@@ -9,7 +9,7 @@
 | Go 包 | 对应 C++ 目录 | 功能 |
 |-------|---------------|------|
 | `recast` | `Recast/` | 导航网格生成（从原始几何体构建导航网格） |
-| `detour` | `Detour/` | 运行时路径寻路与导航网格查询（A*、光线投射、多边形查询） |
+| `detour` | `Detour/` | 运行时路径寻路与导航网格查询（A\*、光线投射、多边形查询） |
 | `detour_crowd` | `DetourCrowd/` | 智能体群体移动、碰撞避免与人群仿真 |
 | `detour_tile_cache` | `DetourTileCache/` | 导航网格分块流式加载（适用于大世界） |
 | `debug_utils` | `DebugUtils/` | 调试可视化绘制接口 |
@@ -68,7 +68,23 @@
 go test -bench=. -benchtime=500ms -benchmem ./detour/
 ```
 
-## 使用示例
+## 示例程序
+
+独立可运行的示例代码位于 [`examples/`](examples/) 目录：
+
+| 示例 | 涉及的包 | 功能 |
+|------|---------|------|
+| [quickstart](examples/quickstart/main.go) | `recast` + `detour` | 完整 NavMesh 构建管线 + A\* 寻路 |
+| [crowd](examples/crowd/main.go) | `detour_crowd` + `detour` | 多智能体群体移动仿真 |
+| [tilecache](examples/tilecache/main.go) | `detour_tile_cache` + `detour` | 动态障碍物添加/移除与瓦片重建 |
+
+直接运行：
+
+```bash
+go run ./examples/quickstart/
+go run ./examples/crowd/
+go run ./examples/tilecache/
+```
 
 ### 安装
 
@@ -76,287 +92,136 @@ go test -bench=. -benchtime=500ms -benchmem ./detour/
 go get github.com/actfuns/recastnavigation
 ```
 
-### 路径寻路（Detour）
+### 完整示例
+
+以下是一个不经过 recast 管线、直接构建 Detour 网格并进行寻路的精简示例。完整的（含 recast 管线）示例请参考 [examples/quickstart/main.go](examples/quickstart/main.go)。
 
 ```go
 package main
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/actfuns/recastnavigation/detour"
 )
 
 func main() {
-	// 1. 从序列化数据加载导航网格
-	navMesh := &detour.NavMesh{}
-	// 假设 navData 是 []byte 格式的导航网格数据
-	navData := loadNavMeshData() // 由 Recast 构建或从文件读取
-	if err := navMesh.Init(navData, 0); err != nil {
-		panic("加载导航网格失败")
+	// 直接构建 10×10 网格导航网格
+	const gridSize = 10
+	const stride = gridSize + 1
+
+	verts := make([]uint16, 0, stride*stride*3)
+	for z := 0; z <= gridSize; z++ {
+		for x := 0; x <= gridSize; x++ {
+			verts = append(verts, uint16(x), 0, uint16(z))
+		}
 	}
 
-	// 2. 创建查询对象
+	polys := make([]uint16, 0, gridSize*gridSize*12)
+	flags := make([]uint16, 0, gridSize*gridSize)
+	areas := make([]uint8, 0, gridSize*gridSize)
+	const boundaryMask uint16 = 0x800f
+
+	for z := 0; z < gridSize; z++ {
+		for x := 0; x < gridSize; x++ {
+			idx := z*stride + x
+			polys = append(polys,
+				uint16(idx), uint16(idx+1), uint16(idx+gridSize+2),
+				uint16(idx), uint16(idx+gridSize+2), uint16(idx+gridSize+1),
+			)
+			if z > 0 {
+				polys = append(polys, uint16((z-1)*gridSize+x))
+			} else {
+				polys = append(polys, boundaryMask)
+			}
+			if x < gridSize-1 {
+				polys = append(polys, uint16(z*gridSize+x+1))
+			} else {
+				polys = append(polys, boundaryMask)
+			}
+			polys = append(polys, boundaryMask, boundaryMask)
+			if z < gridSize-1 {
+				polys = append(polys, uint16((z+1)*gridSize+x))
+			} else {
+				polys = append(polys, boundaryMask)
+			}
+			if x > 0 {
+				polys = append(polys, uint16(z*gridSize+x-1))
+			} else {
+				polys = append(polys, boundaryMask)
+			}
+			flags = append(flags, 0xffff)
+			areas = append(areas, 63)
+		}
+	}
+
+	params := &detour.NavMeshCreateParams{
+		Verts:          verts,
+		VertCount:      stride * stride,
+		Polys:          polys,
+		PolyAreas:      areas,
+		PolyFlags:      flags,
+		PolyCount:      gridSize * gridSize,
+		Nvp:            6,
+		WalkableHeight: 2.0,
+		WalkableRadius: 0.6,
+		WalkableClimb:  1.0,
+		Cs:             1.0,
+		Ch:             0.2,
+		BuildBvTree:    false,
+		Bmin:           [3]float32{0, 0, 0},
+		Bmax:           [3]float32{gridSize, 1, gridSize},
+	}
+
+	data, _, ok := detour.CreateNavMeshData(params)
+	if !ok || data == nil {
+		panic("CreateNavMeshData 失败")
+	}
+
+	nav := &detour.NavMesh{}
+	if err := nav.Init(&detour.NavMeshParams{
+		Orig:       [3]float32{0, 0, 0},
+		TileWidth:  gridSize,
+		TileHeight: gridSize,
+		MaxTiles:   2,
+		MaxPolys:   4096,
+	}); err != nil {
+		panic(fmt.Sprintf("NavMesh.Init: %v", err))
+	}
+	if _, err := nav.AddTile(data, 0, 0); err != nil {
+		panic(fmt.Sprintf("AddTile: %v", err))
+	}
+
 	query := detour.NewNavMeshQuery()
-	if err := query.Init(navMesh, 2048); err != nil {
-		panic("创建查询对象失败")
+	if err := query.Init(nav, 4096); err != nil {
+		panic(fmt.Sprintf("NavMeshQuery.Init: %v", err))
 	}
 
-	// 3. 设置查询过滤器（可包含/排除特定区域和标志）
 	filter := &detour.QueryFilter{}
-	filter.IncludeFlags = 0xffff    // 接受所有多边形标志
-	filter.ExcludeFlags = 0
+	filter.IncludeFlags = 0xffff
 	for i := range filter.AreaCost {
-		filter.AreaCost[i] = 1.0    // 所有区域成本相同
+		filter.AreaCost[i] = 1.0
 	}
 
-	startPos := [3]float32{10, 0, 10}
-	endPos   := [3]float32{20, 0, 20}
 	halfExtents := [3]float32{2, 4, 2}
+	startRef, startPt, _ := query.FindNearestPoly([3]float32{1, 0, 1}, halfExtents, filter)
+	endRef, endPt, _ := query.FindNearestPoly([3]float32{9, 0, 9}, halfExtents, filter)
 
-	// 4. 查询起始和结束多边形
-	startRef, startPt, err := query.FindNearestPoly(startPos, halfExtents, filter)
-	if err != nil || startRef == 0 {
-		panic("找不到起始多边形")
-	}
-	endRef, _, err := query.FindNearestPoly(endPos, halfExtents, filter)
-	if err != nil || endRef == 0 {
-		panic("找不到结束多边形")
-	}
-
-	// 5. A* 寻路（传入预分配切片，0 alloc）
 	path := make([]detour.PolyRef, 4096)
-	npath, err := query.FindPath(startRef, endRef, startPt, endPos, filter, path)
-	if err != nil || npath == 0 {
-		panic("找不到路径")
-	}
+	npath, _ := query.FindPath(startRef, endRef, startPt, endPt, filter, path)
 	path = path[:npath]
-	fmt.Printf("找到路径，%d 个多边形\n", npath)
 
-	// 6. 拉直路径（生成可用的路点，传入预分配切片）
 	straightPath := make([]float32, 4096*3)
 	straightFlags := make([]uint8, 4096)
 	straightRefs := make([]detour.PolyRef, 4096)
-	nstraight, err := query.FindStraightPath(
-		startPt, endPos, path, npath, straightPath, straightFlags, straightRefs, 4096, 0)
-	if err != nil {
-		panic("拉直路径失败")
-	}
-	fmt.Printf("路点数: %d\n", nstraight)
+	nstraight, _ := query.FindStraightPath(startPt, endPt, path, npath,
+		straightPath, straightFlags, straightRefs, 4096, 0)
+
+	fmt.Printf("找到路径，%d 个路点\n", nstraight)
 	for i := 0; i < nstraight; i++ {
 		fmt.Printf("  %d: (%.2f, %.2f, %.2f)\n",
 			i, straightPath[i*3], straightPath[i*3+1], straightPath[i*3+2])
 	}
-}
-
-func loadNavMeshData() []byte { return nil }
-```
-
-### TileCache — 动态障碍（DetourTileCache）
-
-```go
-package main
-
-import (
-	"fmt"
-
-	"github.com/actfuns/recastnavigation/detour"
-	"github.com/actfuns/recastnavigation/detour_tile_cache"
-)
-
-func main() {
-	// 1. 初始化 TileCache
-	params := &detour_tile_cache.TileCacheParams{
-		Orig:                  [3]float32{0, 0, 0},
-		Cs:                    0.3,                  // 单元格大小
-		Ch:                    0.2,                  // 单元格高度
-		Width:                 20,                   // 宽度（单元格数）
-		Height:                20,                   // 高度（单元格数）
-		WalkableHeight:        2.0,
-		WalkableRadius:        0.6,
-		WalkableClimb:         1.0,
-		MaxSimplificationError: 1.3,
-		MaxTiles:              32,
-		MaxObstacles:          128,
-	}
-
-	tc := detour_tile_cache.NewTileCache()
-	alloc := &detour_tile_cache.LinearAllocator{}    // 或自定义分配器
-	comp := &detour_tile_cache.FastLZCompressor{}    // 或自定义压缩器
-	proc := &detour_tile_cache.MeshProcessFunc{      // 网格处理（设置多边形标志）
-		ProcessFunc: func(params *detour_tile_cache.NavMeshCreateParams, polyAreas []byte, polyFlags []uint16) {
-			for i, area := range polyAreas {
-				if area != 0 {
-					polyFlags[i] = 1
-				}
-			}
-		},
-	}
-
-	if err := tc.Init(params, alloc, comp, proc); err != nil {
-		panic("TileCache.Init 失败")
-	}
-
-	// 2. 添加压缩瓦片数据（由 Recast 生成或从文件加载）
-	tileData := loadCompressedTileData() // 使用 dtBuildTileCacheLayer 构建
-	tileRef, err := tc.AddTile(tileData, len(tileData), 0)
-	if err != nil {
-		panic("AddTile 失败")
-	}
-
-	// 3. 初始化 dtNavMesh
-	navMesh := &detour.NavMesh{}
-	if err := navMesh.Init(&detour.NavMeshParams{
-		Orig:       [3]float32{0, 0, 0},
-		TileWidth:  20 * 0.3,
-		TileHeight: 20 * 0.3,
-		MaxTiles:   1,
-		MaxPolys:   4096,
-	}); err != nil {
-		panic("NavMesh.Init 失败")
-	}
-
-	// 4. 构建导航网格瓦片
-	if err := tc.BuildNavMeshTile(tileRef, navMesh); err != nil {
-		panic("BuildNavMeshTile 失败")
-	}
-
-	// 5. 添加动态障碍（圆柱体）
-	obRef, err := tc.AddObstacle([3]float32{3, 0, 3}, 1.5, 4.0)
-	if err != nil {
-		panic("AddObstacle 失败")
-	}
-	fmt.Printf("添加障碍 ref=%d\n", obRef)
-
-	// 6. 更新 TileCache（重建受影响的瓦片）
-	for {
-		done, err := tc.Update(1.0, navMesh)
-		if err != nil {
-			panic("Update 失败")
-		}
-		if done {
-			break
-		}
-	}
-
-	// 7. 移除障碍
-	if err := tc.RemoveObstacle(obRef); err != nil {
-		panic("RemoveObstacle 失败")
-	}
-
-	// 再次 Update 使移除生效
-	for {
-		done, err := tc.Update(1.0, navMesh)
-		if err != nil {
-			panic("Update 失败")
-		}
-		if done {
-			break
-		}
-	}
-
-	fmt.Println("动态障碍处理完成")
-}
-
-func loadCompressedTileData() []byte { return nil }
-```
-
-### 导航网格生成（Recast）
-
-```go
-package main
-
-import (
-	"fmt"
-
-	"github.com/actfuns/recastnavigation/recast"
-)
-
-func main() {
-	// 输入几何体：三角形网格
-	vertices := []float32{
-		0, 0, 0,  10, 0, 0,  10, 0, 10,  0, 0, 10, // 地面
-	}
-	triangles := []int{
-		0, 1, 2,  0, 2, 3, // 两个三角形组成地面
-	}
-	nverts := len(vertices) / 3
-	ntris := len(triangles) / 3
-
-	ctx := &recast.Context{}
-
-	// 1. 计算包围盒
-	bmin, bmax := recast.CalcBounds(vertices, nverts)
-
-	// 2. 设置构建参数
-	cfg := &recast.Config{
-		Cs:             0.3,               // 体素水平尺寸
-		Ch:             0.2,               // 体素垂直尺寸
-		WalkableSlopeAngle: 45,            // 可行走最大坡度
-		WalkableHeight:     2,             // 可行走最小高度（体素数）
-		WalkableClimb:      1,             // 可行走最大步高（体素数）
-		WalkableRadius:     1,             // 可行走半径（体素数）
-		MaxEdgeLen:         12,             // 最大边长（体素数）
-		MaxSimplificationError: 1.3,       // 轮廓简化误差
-		MinRegionArea:      8,             // 最小区域面积（体素数）
-		MergeRegionArea:    20,            // 区域合并阈值
-		MaxVertsPerPoly:    6,             // 多边形最大顶点数
-		TileSize:           0,             // 0 = 单块
-		BorderSize:         0,
-		Bmin:               bmin,
-		Bmax:               bmax,
-	}
-
-	// 3. 计算栅格大小
-	w, h := recast.CalcGridSize(bmin, bmax, cfg.Cs)
-
-	// 4. 构建高度场
-	hf := recast.CreateHeightfield(ctx, w, h, bmin, bmax, cfg.Cs, cfg.Ch)
-
-	// 5. 光栅化三角形
-	rcTriareas := make([]uint8, ntris)
-	recast.MarkWalkableTriangles(ctx, cfg.WalkableSlopeAngle, vertices, nverts,
-		triangles, ntris, rcTriareas)
-	recast.RasterizeTriangles(ctx, vertices, nverts, triangles, rcTriareas, ntris, hf, cfg.WalkableClimb)
-
-	// 6. 过滤不可走区域
-	recast.FilterLowHangingWalkableObstacles(ctx, cfg.WalkableClimb, hf)
-	recast.FilterLedgeSpans(ctx, cfg.WalkableHeight, cfg.WalkableClimb, hf)
-	recast.FilterWalkableLowHeightSpans(ctx, cfg.WalkableHeight, hf)
-
-	// 7. 构建紧凑高度场
-	chf, err := recast.BuildCompactHeightfield(ctx, cfg.WalkableHeight, cfg.WalkableClimb, hf)
-	if err != nil {
-		panic("BuildCompactHeightfield 失败")
-	}
-
-	// 8. 划分区域
-	if err := recast.BuildDistanceField(ctx, chf); err != nil {
-		panic("BuildDistanceField 失败")
-	}
-	if err := recast.BuildRegions(ctx, chf, 0, cfg.MinRegionArea, cfg.MergeRegionArea); err != nil {
-		panic("BuildRegions 失败")
-	}
-
-	// 9. 构建轮廓
-	contSet, err := recast.BuildContours(ctx, chf, cfg.MaxSimplificationError, cfg.MaxEdgeLen, recast.RC_CONTOUR_TESS_WALL_EDGES)
-	if err != nil {
-		panic("BuildContours 失败")
-	}
-
-	// 10. 构建多边形网格
-	polyMesh, err := recast.BuildPolyMesh(ctx, contSet, cfg.MaxVertsPerPoly)
-	if err != nil {
-		panic("BuildPolyMesh 失败")
-	}
-
-	// 11. 构建细节网格
-	if err := recast.BuildPolyMeshDetail(ctx, polyMesh, chf, cfg.DetailSampleDist, cfg.DetailSampleMaxError); err != nil {
-		panic("BuildPolyMeshDetail 失败")
-	}
-
-	fmt.Printf("导航网格构建完成: %d 个顶点, %d 个多边形\n", polyMesh.NVerts, polyMesh.NPolys)
 }
 ```
 
@@ -375,7 +240,6 @@ go test ./...
 - 使用 Go 的垃圾回收代替 C++ 的手动内存池管理
 - 去除了 C++ 的虚函数回调机制，改用 Go 接口
 - 使用 Go 泛型实现 `Min`/`Max`/`Abs`/`Swap` 等工具函数
-- `NavMeshCreateParams.TileX`/`TileY`/`TileLayer` 字段类型为 `int32`（非 `int`），与 C++ `int32_t` 对齐，确保跨平台序列化一致性
 - 算法逻辑与 C++ 完全一致（所有核心函数已逐行对比确认）
 
 ## License
