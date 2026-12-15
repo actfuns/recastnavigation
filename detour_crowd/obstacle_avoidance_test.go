@@ -1,6 +1,8 @@
 package detour_crowd
 
 import (
+	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -791,4 +793,318 @@ func TestPrepare(t *testing.T) {
 			t.Errorf("expected segment.Touch=false when agent is far from segment")
 		}
 	})
+}
+
+func referenceProcessSamplePenalty(q *ObstacleAvoidanceQuery, vcand [3]float32,
+	pos [3]float32, rad float32, vel, dvel [3]float32, minPenalty float32) float32 {
+	dx0 := vcand[0] - dvel[0]
+	dz0 := vcand[2] - dvel[2]
+	vpen := q.params.WeightDesVel * (float32(math.Sqrt(float64(dx0*dx0+dz0*dz0))) * q.invVmax)
+	dx1 := vcand[0] - vel[0]
+	dz1 := vcand[2] - vel[2]
+	vcpen := q.params.WeightCurVel * (float32(math.Sqrt(float64(dx1*dx1+dz1*dz1))) * q.invVmax)
+
+	minPen := minPenalty - vpen - vcpen
+	tThresold := (q.params.WeightToi/minPen - 0.1) * q.params.HorizTime
+	if tThresold-q.params.HorizTime > -1e-6 {
+		return minPenalty
+	}
+
+	tmin := q.params.HorizTime
+	side := float32(0)
+	nside := 0
+
+	for i := 0; i < q.ncircles; i++ {
+		cir := &q.circles[i]
+		vabX := vcand[0]*2 - vel[0] - cir.Vel[0]
+		vabZ := vcand[2]*2 - vel[2] - cir.Vel[2]
+
+		d0 := cir.Dp[0]*vabX + cir.Dp[2]*vabZ
+		d1 := cir.Np[0]*vabX + cir.Np[2]*vabZ
+		s := d0*0.5 + 0.5
+		if d1*2 < s {
+			s = d1 * 2
+		}
+		if s < 0 {
+			s = 0
+		} else if s > 1 {
+			s = 1
+		}
+		side += s
+		nside++
+
+		const eps = 0.0001
+		sx := cir.P[0] - pos[0]
+		sz := cir.P[2] - pos[2]
+		rr := rad + cir.Rad
+		cc := sx*sx + sz*sz - rr*rr
+		aa := vabX*vabX + vabZ*vabZ
+		if aa >= eps {
+			bb := vabX*sx + vabZ*sz
+			dd := bb*bb - aa*cc
+			if dd >= 0 {
+				aaInv := 1.0 / aa
+				rd := float32(math.Sqrt(float64(dd)))
+				htmin := (bb - rd) * aaInv
+				htmax := (bb + rd) * aaInv
+				if htmin < 0 && htmax > 0 {
+					htmin = -htmin * 0.5
+				}
+				if htmin >= 0 && htmin < tmin {
+					tmin = htmin
+					if tmin < tThresold {
+						return minPenalty
+					}
+				}
+			}
+		}
+	}
+
+	for i := 0; i < q.nsegments; i++ {
+		seg := &q.segments[i]
+		var htmin float32
+		if seg.Touch {
+			sdir := vecSub(seg.Q, seg.P)
+			var snorm [3]float32
+			snorm[0] = -sdir[2]
+			snorm[2] = sdir[0]
+			if vecDot2D(snorm, vcand) < 0 {
+				continue
+			}
+			htmin = 0
+		} else {
+			vx := seg.Q[0] - seg.P[0]
+			vz := seg.Q[2] - seg.P[2]
+			wx := pos[0] - seg.P[0]
+			wz := pos[2] - seg.P[2]
+			d := vcand[0]*vz - vcand[2]*vx
+			if float32(math.Abs(float64(d))) < 1e-6 {
+				continue
+			}
+			nx := vcand[0]*wz - vcand[2]*wx
+			htmin = -nx / d
+			if htmin < 0 {
+				continue
+			}
+		}
+		htmin *= 2.0
+		if htmin < tmin {
+			tmin = htmin
+			if tmin < tThresold {
+				return minPenalty
+			}
+		}
+	}
+
+	if nside > 0 {
+		side /= float32(nside)
+	}
+	spen := q.params.WeightSide * side
+	tpen := q.params.WeightToi * (1.0 / (0.1 + tmin*q.invHorizTime))
+	return vpen + vcpen + spen + tpen
+}
+
+func TestProcessSampleCachedMatchesReference(t *testing.T) {
+	q := NewObstacleAvoidanceQuery()
+	if !q.Init(6, 8) {
+		t.Fatal("Init failed")
+	}
+	params := &ObstacleAvoidanceParams{
+		VelBias:       0.4,
+		WeightDesVel:  2.0,
+		WeightCurVel:  0.75,
+		WeightSide:    0.75,
+		WeightToi:     2.5,
+		HorizTime:     2.5,
+		GridSize:      33,
+		AdaptiveDivs:  7,
+		AdaptiveRings: 2,
+		AdaptiveDepth: 5,
+	}
+	q.params = *params
+	q.invHorizTime = 1.0 / params.HorizTime
+	q.vmax = 2.0
+	q.invVmax = 1.0 / 2.0
+
+	q.AddCircle([3]float32{3, 0, 0}, 1.0, [3]float32{0.1, 0, 0.2}, [3]float32{0.3, 0, 0.1})
+	q.AddCircle([3]float32{0, 0, 2}, 0.75, [3]float32{-0.1, 0, 0}, [3]float32{0, 0, 0.2})
+	q.AddSegment([3]float32{2, 0, -5}, [3]float32{2, 0, 5})
+	q.AddSegment([3]float32{0.005, 0, 0}, [3]float32{1, 0, 0})
+
+	pos := [3]float32{0, 0, 0}
+	rad := float32(0.5)
+	vel := [3]float32{0.1, 0, 0}
+	dvel := [3]float32{1, 0, 0}
+	q.prepare(pos, dvel)
+	q.prepareSampleCache(pos, rad)
+
+	candidates := [][3]float32{
+		{0, 0, 0},
+		{1, 0, 0},
+		{2, 0, 0},
+		{2.5, 0, 0.5},
+		{0, 0, 2},
+		{-1, 0, 1},
+		{0.5, 0, -0.5},
+	}
+	for _, vcand := range candidates {
+		want := referenceProcessSamplePenalty(q, vcand, pos, rad, vel, dvel, 9999)
+		got := q.ProcessSample(vcand, 0.5, pos, rad, vel, dvel, 9999, nil)
+		if math.Abs(float64(got-want)) > 1e-5*math.Max(1, math.Abs(float64(want))) {
+			t.Fatalf("vcand %v: ProcessSample = %v, reference = %v", vcand, got, want)
+		}
+		gotPrepared := q.processSamplePrepared(vcand, 0.5, vel, dvel, 9999, nil)
+		if math.Abs(float64(gotPrepared-want)) > 1e-5*math.Max(1, math.Abs(float64(want))) {
+			t.Fatalf("vcand %v: processSamplePrepared = %v, reference = %v", vcand, gotPrepared, want)
+		}
+	}
+}
+
+func equalFloat32Bits(a, b float32) bool {
+	if math.IsNaN(float64(a)) && math.IsNaN(float64(b)) {
+		return true
+	}
+	return math.Float32bits(a) == math.Float32bits(b)
+}
+
+func TestStressObstacleAvoidanceRandomizedCache(t *testing.T) {
+	rng := rand.New(rand.NewSource(2024))
+	for iter := 0; iter < 300; iter++ {
+		q := NewObstacleAvoidanceQuery()
+		if !q.Init(6, 8) {
+			t.Fatal("Init failed")
+		}
+		params := &ObstacleAvoidanceParams{
+			VelBias:       float32(0.1 + rng.Float64()*0.8),
+			WeightDesVel:  float32(0.5 + rng.Float64()*4),
+			WeightCurVel:  float32(0.25 + rng.Float64()*2),
+			WeightSide:    float32(0.25 + rng.Float64()*2),
+			WeightToi:     float32(0.5 + rng.Float64()*4),
+			HorizTime:     float32(0.5 + rng.Float64()*4),
+			GridSize:      uint8(3 + rng.Intn(31)),
+			AdaptiveDivs:  uint8(1 + rng.Intn(16)),
+			AdaptiveRings: uint8(1 + rng.Intn(4)),
+			AdaptiveDepth: uint8(1 + rng.Intn(6)),
+		}
+		q.params = *params
+		q.invHorizTime = 1.0 / params.HorizTime
+		vmax := float32(0.5 + rng.Float64()*4)
+		q.vmax = vmax
+		q.invVmax = 1.0 / vmax
+
+		pos := [3]float32{float32(rng.NormFloat64()), 0, float32(rng.NormFloat64())}
+		rad := float32(0.1 + rng.Float64()*2)
+		velAngle := rng.Float64() * 2 * math.Pi
+		desAngle := rng.Float64() * 2 * math.Pi
+		velMag := float32(0.1+rng.Float64()*0.5) * vmax
+		desMag := float32(0.1+rng.Float64()*0.5) * vmax
+		vel := [3]float32{float32(math.Cos(velAngle)) * velMag, 0, float32(math.Sin(velAngle)) * velMag}
+		dvel := [3]float32{float32(math.Cos(desAngle)) * desMag, 0, float32(math.Sin(desAngle)) * desMag}
+
+		nCircles := rng.Intn(7)
+		for i := 0; i < nCircles; i++ {
+			q.AddCircle(
+				[3]float32{float32(rng.NormFloat64() * 4), 0, float32(rng.NormFloat64() * 4)},
+				float32(0.1+rng.Float64()*2),
+				[3]float32{float32(rng.NormFloat64()), 0, float32(rng.NormFloat64())},
+				[3]float32{float32(rng.NormFloat64()), 0, float32(rng.NormFloat64())},
+			)
+		}
+		nSegments := rng.Intn(9)
+		for i := 0; i < nSegments; i++ {
+			p1 := [3]float32{float32(rng.NormFloat64() * 4), 0, float32(rng.NormFloat64() * 4)}
+			p2 := [3]float32{float32(rng.NormFloat64() * 4), 0, float32(rng.NormFloat64() * 4)}
+			if i == 0 {
+				p1 = [3]float32{pos[0] + 0.002, 0, pos[2]}
+				p2 = [3]float32{pos[0] + 1, 0, pos[2] + 0.3}
+			}
+			q.AddSegment(p1, p2)
+		}
+
+		q.prepare(pos, dvel)
+		q.prepareSampleCache(pos, rad)
+		vcand := [3]float32{float32(rng.NormFloat64() * 2), 0, float32(rng.NormFloat64() * 2)}
+		want := referenceProcessSamplePenalty(q, vcand, pos, rad, vel, dvel, 1e9)
+		got := q.processSamplePrepared(vcand, 0.5, vel, dvel, 1e9, nil)
+		if !equalFloat32Bits(got, want) {
+			t.Fatalf("iter %d processSamplePrepared mismatch: got=%v want=%v", iter, got, want)
+		}
+		gotPublic := q.ProcessSample(vcand, 0.5, pos, rad, vel, dvel, 1e9, nil)
+		if !equalFloat32Bits(gotPublic, want) {
+			t.Fatalf("iter %d ProcessSample mismatch: got=%v want=%v", iter, gotPublic, want)
+		}
+
+		nvel, ns := q.SampleVelocityGrid(pos, rad, vmax, vel, dvel, params, nil)
+		if ns <= 0 || !finiteCrowdVec(nvel) || nvel[1] != 0 {
+			t.Fatalf("iter %d SampleVelocityGrid invalid: nvel=%v ns=%d", iter, nvel, ns)
+		}
+		nvelA, nsA := q.SampleVelocityAdaptive(pos, rad, vmax, vel, dvel, params, nil)
+		if nsA <= 0 || !finiteCrowdVec(nvelA) || nvelA[1] != 0 {
+			t.Fatalf("iter %d SampleVelocityAdaptive invalid: nvel=%v ns=%d", iter, nvelA, nsA)
+		}
+	}
+}
+
+func finiteCrowdVec(v [3]float32) bool {
+	for i := 0; i < 3; i++ {
+		if math.IsNaN(float64(v[i])) || math.IsInf(float64(v[i]), 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func BenchmarkObstacleAvoidanceSampling(b *testing.B) {
+	for _, mode := range []string{"grid", "adaptive"} {
+		for _, withObstacles := range []bool{false, true} {
+			name := mode
+			if withObstacles {
+				name += "_obstacles"
+			} else {
+				name += "_empty"
+			}
+			b.Run(name, func(b *testing.B) {
+				q := NewObstacleAvoidanceQuery()
+				if !q.Init(6, 8) {
+					b.Fatal("Init failed")
+				}
+				params := &ObstacleAvoidanceParams{
+					VelBias:       0.4,
+					WeightDesVel:  2.0,
+					WeightCurVel:  0.75,
+					WeightSide:    0.75,
+					WeightToi:     2.5,
+					HorizTime:     2.5,
+					GridSize:      33,
+					AdaptiveDivs:  7,
+					AdaptiveRings: 2,
+					AdaptiveDepth: 5,
+				}
+				if withObstacles {
+					q.AddCircle([3]float32{2, 0, 0}, 0.5, [3]float32{0, 0, 0}, [3]float32{0, 0, 0})
+					q.AddCircle([3]float32{-1.5, 0, 2}, 0.6, [3]float32{0, 0, 0}, [3]float32{0, 0, 0})
+					q.AddCircle([3]float32{0, 0, -2}, 0.4, [3]float32{0, 0, 0}, [3]float32{0, 0, 0})
+					q.AddSegment([3]float32{2, 0, -4}, [3]float32{2, 0, 4})
+					q.AddSegment([3]float32{-3, 0, -1}, [3]float32{-3, 0, 1})
+					q.AddSegment([3]float32{-1, 0, 3}, [3]float32{1, 0, 3})
+				}
+				pos := [3]float32{0, 0, 0}
+				vel := [3]float32{0.3, 0, 0.2}
+				dvel := [3]float32{1.5, 0, 0.5}
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					var nvel [3]float32
+					var ns int
+					if mode == "grid" {
+						nvel, ns = q.SampleVelocityGrid(pos, 0.5, 2.0, vel, dvel, params, nil)
+					} else {
+						nvel, ns = q.SampleVelocityAdaptive(pos, 0.5, 2.0, vel, dvel, params, nil)
+					}
+					if ns == 0 || !finiteCrowdVec(nvel) {
+						b.Fatal("invalid sample result")
+					}
+				}
+			})
+		}
+	}
 }

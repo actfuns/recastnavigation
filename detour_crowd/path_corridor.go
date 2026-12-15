@@ -90,15 +90,12 @@ func (c *PathCorridor) OptimizePathVisibility(next [3]float32, pathOptimizationR
 	delta := vecSub(goal, c.pos)
 	goal = vecMad(c.pos, delta, pathOptimizationRange/dist)
 
-	const maxRes = 32
-	res := make([]PolyRef, maxRes)
-	hit := &RaycastHit{}
+	var hit RaycastHit
 	// Use default options (0) and no previous ref for visibility optimization.
-	navquery.Raycast(c.path[0], c.pos, goal, filter, 0, 0, hit)
+	navquery.Raycast(c.path[0], c.pos, goal, filter, 0, 0, &hit)
 	nres := hit.PathCount
 	if nres > 1 && hit.T > 0.99 {
-		copy(res[:nres], hit.Path[:nres])
-		c.npath = mergeCorridorStartShortcut(c.path, c.npath, c.maxPath, res, nres)
+		c.npath = mergeCorridorStartShortcut(c.path, c.npath, c.maxPath, hit.Path[:nres], nres)
 	}
 }
 
@@ -111,7 +108,8 @@ func (c *PathCorridor) OptimizePathTopology(navquery *detour.NavMeshQuery, filte
 	const maxIter = 32
 	const maxRes = 32
 
-	res := make([]PolyRef, maxRes)
+	var resBuf [maxRes]PolyRef
+	res := resBuf[:]
 	nres := 0
 	navquery.FindPathSliced(c.path[0], c.path[c.npath-1], c.pos, c.target, filter, 0)
 	navquery.UpdateSlicedPath(maxIter)
@@ -222,8 +220,10 @@ func (c *PathCorridor) IsValid(maxLookAhead int, navquery *detour.NavMeshQuery, 
 // MovePosition moves the position from the current location to the desired location.
 func (c *PathCorridor) MovePosition(npos [3]float32, navquery *detour.NavMeshQuery, filter *QueryFilter) bool {
 	const maxVisited = 16
-	result := make([]float32, maxVisited*3)
-	visited := make([]PolyRef, maxVisited)
+	var resultBuf [maxVisited * 3]float32
+	var visitedBuf [maxVisited]PolyRef
+	result := resultBuf[:]
+	visited := visitedBuf[:]
 	nvisited, err := navquery.MoveAlongSurface(c.path[0], c.pos, npos, filter, result, visited, maxVisited)
 	if err == nil {
 		c.npath = mergeCorridorStartMoved(c.path, c.npath, c.maxPath, visited, nvisited)
@@ -242,8 +242,10 @@ func (c *PathCorridor) MovePosition(npos [3]float32, navquery *detour.NavMeshQue
 // MoveTargetPosition moves the target from the current location to the desired location.
 func (c *PathCorridor) MoveTargetPosition(npos [3]float32, navquery *detour.NavMeshQuery, filter *QueryFilter) bool {
 	const maxVisited = 16
-	result := make([]float32, maxVisited*3)
-	visited := make([]PolyRef, maxVisited)
+	var resultBuf [maxVisited * 3]float32
+	var visitedBuf [maxVisited]PolyRef
+	result := resultBuf[:]
+	visited := visitedBuf[:]
 	nvisited, err := navquery.MoveAlongSurface(c.path[c.npath-1], c.target, npos, filter, result, visited, maxVisited)
 	if err == nil {
 		c.npath = mergeCorridorEndMoved(c.path, c.npath, c.maxPath, visited, nvisited)

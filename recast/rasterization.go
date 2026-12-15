@@ -137,9 +137,10 @@ func dividePoly(inVerts []float32, inVertsCount int,
 	axisOffset float32, axis Axis) (int, int) {
 
 	// How far positive or negative away from the separating axis is each vertex.
-	inVertAxisDelta := make([]float32, inVertsCount)
-	for inVert := 0; inVert < inVertsCount; inVert++ {
-		inVertAxisDelta[inVert] = axisOffset - inVerts[inVert*3+int(axis)]
+	var inVertAxisDelta [12]float32
+	axisIndex := int(axis)
+	for inVert, off := 0, axisIndex; inVert < inVertsCount; inVert, off = inVert+1, off+3 {
+		inVertAxisDelta[inVert] = axisOffset - inVerts[off]
 	}
 
 	poly1Vert := 0
@@ -153,28 +154,38 @@ func dividePoly(inVerts []float32, inVertsCount int,
 			outVerts1[poly1Vert*3+0] = inVerts[inVertB*3+0] + (inVerts[inVertA*3+0]-inVerts[inVertB*3+0])*s
 			outVerts1[poly1Vert*3+1] = inVerts[inVertB*3+1] + (inVerts[inVertA*3+1]-inVerts[inVertB*3+1])*s
 			outVerts1[poly1Vert*3+2] = inVerts[inVertB*3+2] + (inVerts[inVertA*3+2]-inVerts[inVertB*3+2])*s
-			copy(outVerts2[poly2Vert*3:poly2Vert*3+3], outVerts1[poly1Vert*3:poly1Vert*3+3])
+			outVerts2[poly2Vert*3+0] = outVerts1[poly1Vert*3+0]
+			outVerts2[poly2Vert*3+1] = outVerts1[poly1Vert*3+1]
+			outVerts2[poly2Vert*3+2] = outVerts1[poly1Vert*3+2]
 			poly1Vert++
 			poly2Vert++
 
 			// add the inVertA point to the right polygon. Do NOT add points that are on the dividing line
 			if inVertAxisDelta[inVertA] > 0 {
-				copy(outVerts1[poly1Vert*3:poly1Vert*3+3], inVerts[inVertA*3:inVertA*3+3])
+				outVerts1[poly1Vert*3+0] = inVerts[inVertA*3+0]
+				outVerts1[poly1Vert*3+1] = inVerts[inVertA*3+1]
+				outVerts1[poly1Vert*3+2] = inVerts[inVertA*3+2]
 				poly1Vert++
 			} else if inVertAxisDelta[inVertA] < 0 {
-				copy(outVerts2[poly2Vert*3:poly2Vert*3+3], inVerts[inVertA*3:inVertA*3+3])
+				outVerts2[poly2Vert*3+0] = inVerts[inVertA*3+0]
+				outVerts2[poly2Vert*3+1] = inVerts[inVertA*3+1]
+				outVerts2[poly2Vert*3+2] = inVerts[inVertA*3+2]
 				poly2Vert++
 			}
 		} else {
 			// add the inVertA point to the right polygon.
 			if inVertAxisDelta[inVertA] >= 0 {
-				copy(outVerts1[poly1Vert*3:poly1Vert*3+3], inVerts[inVertA*3:inVertA*3+3])
+				outVerts1[poly1Vert*3+0] = inVerts[inVertA*3+0]
+				outVerts1[poly1Vert*3+1] = inVerts[inVertA*3+1]
+				outVerts1[poly1Vert*3+2] = inVerts[inVertA*3+2]
 				poly1Vert++
 				if inVertAxisDelta[inVertA] != 0 {
 					continue
 				}
 			}
-			copy(outVerts2[poly2Vert*3:poly2Vert*3+3], inVerts[inVertA*3:inVertA*3+3])
+			outVerts2[poly2Vert*3+0] = inVerts[inVertA*3+0]
+			outVerts2[poly2Vert*3+1] = inVerts[inVertA*3+1]
+			outVerts2[poly2Vert*3+2] = inVerts[inVertA*3+2]
 			poly2Vert++
 		}
 	}
@@ -185,16 +196,23 @@ func dividePoly(inVerts []float32, inVertsCount int,
 // rasterizeTri rasterizes a single triangle to the heightfield.
 func rasterizeTri(v0, v1, v2 [3]float32, areaID uint8, hf *Heightfield, hfBBMin, hfBBMax [3]float32, cellSize, inverseCellSize, inverseCellHeight float32, flagMergeThreshold int) bool {
 	// Calculate the bounding box of the triangle.
-	triBBMin := v0
-	triBBMin = Vmin(triBBMin, v1)
-	triBBMin = Vmin(triBBMin, v2)
-
-	triBBMax := v0
-	triBBMax = Vmax(triBBMax, v1)
-	triBBMax = Vmax(triBBMax, v2)
+	triMinX := min(v0[0], v1[0])
+	triMinX = min(triMinX, v2[0])
+	triMinY := min(v0[1], v1[1])
+	triMinY = min(triMinY, v2[1])
+	triMinZ := min(v0[2], v1[2])
+	triMinZ = min(triMinZ, v2[2])
+	triMaxX := max(v0[0], v1[0])
+	triMaxX = max(triMaxX, v2[0])
+	triMaxY := max(v0[1], v1[1])
+	triMaxY = max(triMaxY, v2[1])
+	triMaxZ := max(v0[2], v1[2])
+	triMaxZ = max(triMaxZ, v2[2])
 
 	// If the triangle does not touch the bounding box of the heightfield, skip the triangle.
-	if !OverlapBounds(triBBMin, triBBMax, hfBBMin, hfBBMax) {
+	if !(triMinX <= hfBBMax[0] && triMaxX >= hfBBMin[0] &&
+		triMinY <= hfBBMax[1] && triMaxY >= hfBBMin[1] &&
+		triMinZ <= hfBBMax[2] && triMaxZ >= hfBBMin[2]) {
 		return true
 	}
 
@@ -203,15 +221,15 @@ func rasterizeTri(v0, v1, v2 [3]float32, areaID uint8, hf *Heightfield, hfBBMin,
 	by := hfBBMax[1] - hfBBMin[1]
 
 	// Calculate the footprint of the triangle on the grid's z-axis
-	z0 := int((triBBMin[2] - hfBBMin[2]) * inverseCellSize)
-	z1 := int((triBBMax[2] - hfBBMin[2]) * inverseCellSize)
+	z0 := int((triMinZ - hfBBMin[2]) * inverseCellSize)
+	z1 := int((triMaxZ - hfBBMin[2]) * inverseCellSize)
 
 	// use -1 rather than 0 to cut the polygon properly at the start of the tile
 	z0 = Clamp(z0, -1, h-1)
 	z1 = Clamp(z1, 0, h-1)
 
 	// Clip the triangle into all grid cells it touches.
-	buf := make([]float32, 7*3*4)
+	var buf [7 * 3 * 4]float32
 	in := buf[0 : 7*3]
 	inRow := buf[7*3 : 7*3*2]
 	p1 := buf[7*3*2 : 7*3*3]

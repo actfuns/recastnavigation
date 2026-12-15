@@ -2,6 +2,7 @@ package detour
 
 import (
 	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -833,4 +834,335 @@ func TestGridNavmeshStraightPath(t *testing.T) {
 		}
 		t.Logf("straight path (area crossings): %d corners", nStraight)
 	})
+}
+
+func TestCppParityMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		rows, cols     int
+		cellSize       float32
+		sx, sz, ex, ez float32
+		r1, r2, localR float32
+		wantPath       int
+		wantStraight   int
+		wantRayPath    int
+		wantCircle1    int
+		wantCircle2    int
+		wantLocal      int
+		wantQueryPolys int
+		wantNearestX   float32
+		wantNearestZ   float32
+	}{
+		{"c1_5x7_cs4", 5, 7, 4, 2, 3, 22, 18, 10, 15, 12, 18, 4, 18, 53, 69, 59, 24, 2, 3},
+		{"c2_10x8_cs3.5", 10, 8, 3.5, 1.5, 2, 24, 30, 8, 16, 12, 30, 3, 30, 48, 142, 62, 18, 1.5, 2},
+		{"c3_12x12_cs2.5", 12, 12, 2.5, 1.25, 1.25, 27.5, 27.5, 5, 10, 8, 42, 6, 42, 41, 133, 62, 18, 1.25, 1.25},
+		{"c4_20x20_cs10", 20, 20, 10, 2, 2, 192, 2, 50, 100, 25, 39, 2, 39, 100, 354, 32, 12, 2, 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := buildTestGridNavmesh(t, c.rows, c.cols, c.cellSize)
+			q := NewNavMeshQuery()
+			if err := q.Init(m, 65535); err != nil {
+				t.Fatalf("query.Init: %v", err)
+			}
+			filter := NewQueryFilter()
+			he := [3]float32{c.cellSize, 2, c.cellSize}
+			sp := [3]float32{c.sx, 0, c.sz}
+			ep := [3]float32{c.ex, 0, c.ez}
+			sref, snear, err := q.FindNearestPoly(sp, he, filter)
+			if err != nil || sref == 0 {
+				t.Fatalf("FindNearestPoly start: ref=%d err=%v", sref, err)
+			}
+			eref, enear, err := q.FindNearestPoly(ep, he, filter)
+			if err != nil || eref == 0 {
+				t.Fatalf("FindNearestPoly end: ref=%d err=%v", eref, err)
+			}
+			if math.Abs(float64(snear[0]-c.wantNearestX)) > 1e-4 || math.Abs(float64(snear[2]-c.wantNearestZ)) > 1e-4 {
+				t.Fatalf("nearest start = (%.5f,%.5f), want (%.5f,%.5f)", snear[0], snear[2], c.wantNearestX, c.wantNearestZ)
+			}
+			path := make([]PolyRef, 4096)
+			npath, err := q.FindPath(sref, eref, snear, enear, filter, path)
+			if err != nil {
+				t.Fatalf("FindPath: %v", err)
+			}
+			if npath != c.wantPath {
+				t.Fatalf("path count = %d, want %d", npath, c.wantPath)
+			}
+			straight := make([]float32, 256*3)
+			sflags := make([]uint8, 256)
+			srefs := make([]PolyRef, 256)
+			nstraight, err := q.FindStraightPath(snear, enear, path[:npath], npath, straight, sflags, srefs, 256, 0)
+			if err != nil && err != ErrPartialResult {
+				t.Fatalf("FindStraightPath: %v", err)
+			}
+			if nstraight != c.wantStraight {
+				t.Fatalf("straight count = %d, want %d", nstraight, c.wantStraight)
+			}
+			hit := &RaycastHit{}
+			if err := q.Raycast(sref, snear, enear, filter, 0, 0, hit); err != nil {
+				t.Fatalf("Raycast: %v", err)
+			}
+			if hit.PathCount != c.wantRayPath {
+				t.Fatalf("raycast path count = %d, want %d", hit.PathCount, c.wantRayPath)
+			}
+			if !math.IsInf(float64(hit.T), 0) || hit.T <= 0 {
+				// C++ 和 Go 均使用 FLT_MAX 表示到达终点
+				if !math.IsInf(float64(hit.T), 1) && hit.T != float32(math.MaxFloat32) {
+					t.Fatalf("raycast t = %v, want MaxFloat32", hit.T)
+				}
+			}
+			center := [3]float32{(c.sx + c.ex) * 0.5, 0, (c.sz + c.ez) * 0.5}
+			cref, cnear, err := q.FindNearestPoly(center, he, filter)
+			if err != nil || cref == 0 {
+				t.Fatalf("FindNearestPoly center: ref=%d err=%v", cref, err)
+			}
+			refs := make([]PolyRef, 4096)
+			parents := make([]PolyRef, 4096)
+			costs := make([]float32, 4096)
+			nc1, err := q.FindPolysAroundCircle(cref, cnear, c.r1, filter, refs, parents, costs, 4096)
+			if err != nil {
+				t.Fatalf("FindPolysAroundCircle r1: %v", err)
+			}
+			if nc1 != c.wantCircle1 {
+				t.Fatalf("circle1 count = %d, want %d", nc1, c.wantCircle1)
+			}
+			nc2, err := q.FindPolysAroundCircle(cref, cnear, c.r2, filter, refs, parents, costs, 4096)
+			if err != nil {
+				t.Fatalf("FindPolysAroundCircle r2: %v", err)
+			}
+			if nc2 != c.wantCircle2 {
+				t.Fatalf("circle2 count = %d, want %d", nc2, c.wantCircle2)
+			}
+			nloc, err := q.FindLocalNeighbourhood(cref, cnear, c.localR, filter, refs, parents, 4096)
+			if err != nil {
+				t.Fatalf("FindLocalNeighbourhood: %v", err)
+			}
+			if nloc != c.wantLocal {
+				t.Fatalf("local count = %d, want %d", nloc, c.wantLocal)
+			}
+			qpolys := make([]PolyRef, 512)
+			nqp, err := q.QueryPolygons(cnear, he, filter, qpolys, 512)
+			if err != nil {
+				t.Fatalf("QueryPolygons: %v", err)
+			}
+			if nqp != c.wantQueryPolys {
+				t.Fatalf("query polys = %d, want %d", nqp, c.wantQueryPolys)
+			}
+		})
+	}
+}
+
+func finite3(v [3]float32) bool {
+	return !math.IsNaN(float64(v[0])) && !math.IsInf(float64(v[0]), 0) &&
+		!math.IsNaN(float64(v[1])) && !math.IsInf(float64(v[1]), 0) &&
+		!math.IsNaN(float64(v[2])) && !math.IsInf(float64(v[2]), 0)
+}
+
+func TestStressDetourQueryVariants(t *testing.T) {
+	cases := []struct {
+		name       string
+		rows, cols int
+		cellSize   float32
+		seed       int64
+		queries    int
+	}{
+		{"tiny_2x2", 2, 2, 10, 11, 20},
+		{"odd_5x7", 5, 7, 4, 22, 20},
+		{"grid_10x10", 10, 10, 10, 33, 15},
+		{"large_20x20", 20, 20, 10, 44, 10},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := buildTestGridNavmesh(t, c.rows, c.cols, c.cellSize)
+			q := NewNavMeshQuery()
+			if err := q.Init(m, 8192); err != nil {
+				t.Fatalf("NavMeshQuery.Init: %v", err)
+			}
+			filter := NewQueryFilter()
+			rng := rand.New(rand.NewSource(c.seed))
+			he := [3]float32{c.cellSize, 2, c.cellSize}
+			maxX := float32(c.cols) * c.cellSize
+			maxZ := float32(c.rows) * c.cellSize
+			path := make([]PolyRef, 2048)
+			straight := make([]float32, 128*3)
+			straightFlags := make([]uint8, 128)
+			straightRefs := make([]PolyRef, 128)
+			moveResult := make([]float32, 48*3)
+			moveVisited := make([]PolyRef, 48)
+			refs := make([]PolyRef, 4096)
+			parents := make([]PolyRef, 4096)
+			costs := make([]float32, 4096)
+			queryPolys := make([]PolyRef, 512)
+
+			for iter := 0; iter < c.queries; iter++ {
+				startPos := [3]float32{
+					float32(rng.Float64()) * maxX,
+					0,
+					float32(rng.Float64()) * maxZ,
+				}
+				endPos := [3]float32{
+					float32(rng.Float64()) * maxX,
+					0,
+					float32(rng.Float64()) * maxZ,
+				}
+				startRef, startNearest, err := q.FindNearestPoly(startPos, he, filter)
+				if err != nil || startRef == 0 {
+					t.Fatalf("iter %d FindNearestPoly start: ref=%d err=%v", iter, startRef, err)
+				}
+				endRef, endNearest, err := q.FindNearestPoly(endPos, he, filter)
+				if err != nil || endRef == 0 {
+					t.Fatalf("iter %d FindNearestPoly end: ref=%d err=%v", iter, endRef, err)
+				}
+				if !finite3(startNearest) || !finite3(endNearest) {
+					t.Fatalf("iter %d non-finite nearest points", iter)
+				}
+
+				n, err := q.FindPath(startRef, endRef, startNearest, endNearest, filter, path)
+				if err != nil || n <= 0 {
+					t.Fatalf("iter %d FindPath: n=%d err=%v", iter, n, err)
+				}
+				if path[0] != startRef || path[n-1] != endRef {
+					t.Fatalf("iter %d FindPath endpoints mismatch: first=%d last=%d start=%d end=%d",
+						iter, path[0], path[n-1], startRef, endRef)
+				}
+
+				ns, err := q.FindStraightPath(startNearest, endNearest, path[:n], n,
+					straight, straightFlags, straightRefs, 128, 0)
+				if err != nil && err != ErrPartialResult {
+					t.Fatalf("iter %d FindStraightPath: %v", iter, err)
+				}
+				if ns < 2 {
+					t.Fatalf("iter %d FindStraightPath returned %d", iter, ns)
+				}
+				for i := 0; i < ns; i++ {
+					if !finite3([3]float32{straight[i*3], straight[i*3+1], straight[i*3+2]}) {
+						t.Fatalf("iter %d straight vertex %d not finite", iter, i)
+					}
+				}
+
+				hit := &RaycastHit{}
+				if err := q.Raycast(startRef, startNearest, endNearest, filter, 0, 0, hit); err != nil {
+					t.Fatalf("iter %d Raycast: %v", iter, err)
+				}
+				if hit.PathCount <= 0 || hit.PathCount > MaxRaycastPathSize {
+					t.Fatalf("iter %d Raycast pathCount=%d", iter, hit.PathCount)
+				}
+				if hit.T < 0 || math.IsNaN(float64(hit.T)) {
+					t.Fatalf("iter %d Raycast invalid t=%v", iter, hit.T)
+				}
+
+				moveEnd := [3]float32{
+					startNearest[0] + (endNearest[0]-startNearest[0])*0.1,
+					0,
+					startNearest[2] + (endNearest[2]-startNearest[2])*0.1,
+				}
+				nm, merr := q.MoveAlongSurface(startRef, startNearest, moveEnd, filter, moveResult, moveVisited, 48)
+				if merr != nil && merr != ErrBufferTooSmall {
+					t.Fatalf("iter %d MoveAlongSurface: %v", iter, merr)
+				}
+				if nm <= 0 {
+					t.Fatalf("iter %d MoveAlongSurface returned %d", iter, nm)
+				}
+				if !finite3([3]float32{moveResult[0], moveResult[1], moveResult[2]}) {
+					t.Fatalf("iter %d MoveAlongSurface non-finite result", iter)
+				}
+
+				radius := c.cellSize * float32(1+rng.Intn(6))
+				nl, err := q.FindLocalNeighbourhood(startRef, startNearest, radius, filter, refs, parents, 4096)
+				if err != nil || nl <= 0 {
+					t.Fatalf("iter %d FindLocalNeighbourhood: n=%d err=%v", iter, nl, err)
+				}
+				if refs[0] != startRef {
+					t.Fatalf("iter %d local neighbourhood first ref %d != %d", iter, refs[0], startRef)
+				}
+				for i := 0; i < nl; i++ {
+					if !q.IsValidPolyRef(refs[i], filter) {
+						t.Fatalf("iter %d local ref %d invalid", iter, refs[i])
+					}
+					if parents[i] != 0 && !q.IsValidPolyRef(parents[i], filter) {
+						t.Fatalf("iter %d local parent %d invalid", iter, parents[i])
+					}
+				}
+
+				nc, err := q.FindPolysAroundCircle(startRef, startNearest, radius, filter, refs, parents, costs, 4096)
+				if err != nil || nc <= 0 {
+					t.Fatalf("iter %d FindPolysAroundCircle: n=%d err=%v", iter, nc, err)
+				}
+				if refs[0] != startRef {
+					t.Fatalf("iter %d circle first ref %d != %d", iter, refs[0], startRef)
+				}
+				for i := 0; i < nc; i++ {
+					if !q.IsValidPolyRef(refs[i], filter) {
+						t.Fatalf("iter %d circle ref %d invalid", iter, refs[i])
+					}
+					if costs[i] < 0 || math.IsNaN(float64(costs[i])) {
+						t.Fatalf("iter %d circle cost %v invalid", iter, costs[i])
+					}
+				}
+
+				shapeR := c.cellSize * float32(1+rng.Intn(3))
+				shape := []float32{
+					startNearest[0] - shapeR, 0, startNearest[2] - shapeR,
+					startNearest[0] + shapeR, 0, startNearest[2] - shapeR,
+					startNearest[0] + shapeR, 0, startNearest[2] + shapeR,
+					startNearest[0] - shapeR, 0, startNearest[2] + shapeR,
+				}
+				nsh, err := q.FindPolysAroundShape(startRef, shape, 4, filter, refs, parents, costs, 4096)
+				if err != nil || nsh <= 0 {
+					t.Fatalf("iter %d FindPolysAroundShape: n=%d err=%v", iter, nsh, err)
+				}
+
+				nqp, err := q.QueryPolygons(startNearest, [3]float32{c.cellSize * 2, 2, c.cellSize * 2}, filter, queryPolys, 512)
+				if err != nil || nqp <= 0 {
+					t.Fatalf("iter %d QueryPolygons: n=%d err=%v", iter, nqp, err)
+				}
+				for i := 0; i < nqp; i++ {
+					if !q.IsValidPolyRef(queryPolys[i], filter) {
+						t.Fatalf("iter %d QueryPolygons ref %d invalid", iter, queryPolys[i])
+					}
+				}
+
+				h, err := q.GetPolyHeight(startRef, startNearest)
+				if err == nil && (math.IsNaN(float64(h)) || math.IsInf(float64(h), 0)) {
+					t.Fatalf("iter %d GetPolyHeight non-finite", iter)
+				}
+				cp, _, err := q.ClosestPointOnPoly(startRef, [3]float32{startNearest[0], startNearest[1] + 5, startNearest[2]})
+				if err != nil || !finite3(cp) {
+					t.Fatalf("iter %d ClosestPointOnPoly: pt=%v err=%v", iter, cp, err)
+				}
+
+				if err := q.FindPathSliced(startRef, endRef, startNearest, endNearest, filter, 0); err != nil && err != ErrInProgress {
+					t.Fatalf("iter %d FindPathSliced: %v", iter, err)
+				}
+				for step := 0; step < 100; step++ {
+					err = q.UpdateSlicedPath(100)
+					if err != ErrInProgress {
+						break
+					}
+				}
+				if err != nil && err != ErrInProgress && err != ErrPartialResult {
+					t.Fatalf("iter %d UpdateSlicedPath: %v", iter, err)
+				}
+				if err == nil {
+					nsliced, gerr := q.GetPathFromSlicedPath(path, 2048)
+					if gerr != nil {
+						t.Fatalf("iter %d GetPathFromSlicedPath: %v", iter, gerr)
+					}
+					if nsliced <= 0 {
+						t.Fatalf("iter %d sliced path empty", iter)
+					}
+				}
+
+				rf := func() float32 { return float32(rng.Float64()) }
+				randRef, randPt, err := q.FindRandomPoint(filter, rf)
+				if err != nil || randRef == 0 || !finite3(randPt) {
+					t.Fatalf("iter %d FindRandomPoint: ref=%d pt=%v err=%v", iter, randRef, randPt, err)
+				}
+				randRef2, randPt2, err := q.FindRandomPointAroundCircle(startRef, startNearest, radius, filter, rf)
+				if err != nil || randRef2 == 0 || !finite3(randPt2) {
+					t.Fatalf("iter %d FindRandomPointAroundCircle: ref=%d pt=%v err=%v", iter, randRef2, randPt2, err)
+				}
+			}
+		})
+	}
 }

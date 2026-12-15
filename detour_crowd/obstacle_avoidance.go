@@ -13,12 +13,17 @@ type ObstacleCircle struct {
 	DVel   [3]float32 // Desired velocity of the obstacle
 	Rad    float32    // Radius of the obstacle
 	Dp, Np [3]float32 // Used for side selection during sampling
+
+	relX, relZ, cc float32
 }
 
 // ObstacleSegment represents a line segment obstacle for avoidance.
 type ObstacleSegment struct {
 	P, Q  [3]float32 // End points of the obstacle segment
 	Touch bool
+
+	vx, vz, wx, wz float32
+	snormX, snormZ float32
 }
 
 // MaxPatternDivs is the max number of adaptive divisions.
@@ -182,6 +187,8 @@ type ObstacleAvoidanceQuery struct {
 	maxSegments int
 	segments    []ObstacleSegment
 	nsegments   int
+
+	pattern []float32
 }
 
 // NewObstacleAvoidanceQuery creates a new obstacle avoidance query.
@@ -198,6 +205,7 @@ func (q *ObstacleAvoidanceQuery) Init(maxCircles, maxSegments int) bool {
 	q.maxSegments = maxSegments
 	q.nsegments = 0
 	q.segments = make([]ObstacleSegment, maxSegments)
+	q.pattern = make([]float32, (MaxPatternDivs*MaxPatternRings+1)*2)
 
 	return true
 }
@@ -265,10 +273,39 @@ func (q *ObstacleAvoidanceQuery) prepare(pos, dvel [3]float32) {
 	}
 }
 
+func (q *ObstacleAvoidanceQuery) prepareSampleCache(pos [3]float32, rad float32) {
+	for i := 0; i < q.ncircles; i++ {
+		cir := &q.circles[i]
+		relX := cir.P[0] - pos[0]
+		relZ := cir.P[2] - pos[2]
+		cir.relX = relX
+		cir.relZ = relZ
+		rr := rad + cir.Rad
+		cir.cc = relX*relX + relZ*relZ - rr*rr
+	}
+	for i := 0; i < q.nsegments; i++ {
+		seg := &q.segments[i]
+		vx := seg.Q[0] - seg.P[0]
+		vz := seg.Q[2] - seg.P[2]
+		seg.vx = vx
+		seg.vz = vz
+		seg.wx = pos[0] - seg.P[0]
+		seg.wz = pos[2] - seg.P[2]
+		seg.snormX = -vz
+		seg.snormZ = vx
+	}
+}
+
 // ProcessSample calculates the penalty for a given velocity vector.
 func (q *ObstacleAvoidanceQuery) ProcessSample(vcand [3]float32, cs float32,
 	pos [3]float32, rad float32, vel, dvel [3]float32,
 	minPenalty float32, debug *ObstacleAvoidanceDebugData) float32 {
+	q.prepareSampleCache(pos, rad)
+	return q.processSamplePrepared(vcand, cs, vel, dvel, minPenalty, debug)
+}
+
+func (q *ObstacleAvoidanceQuery) processSamplePrepared(vcand [3]float32, cs float32,
+	vel, dvel [3]float32, minPenalty float32, debug *ObstacleAvoidanceDebugData) float32 {
 
 	// Penalty for straying away from the desired and current velocities
 	dx0 := vcand[0] - dvel[0]
@@ -316,15 +353,10 @@ func (q *ObstacleAvoidanceQuery) ProcessSample(vcand [3]float32, cs float32,
 		// Inline sweepCircleCircle
 		{
 			const eps = 0.0001
-			sx := cir.P[0] - pos[0]
-			_ = cir.P[1] - pos[1]
-			sz := cir.P[2] - pos[2]
-			rr := rad + cir.Rad
-			cc := sx*sx + sz*sz - rr*rr
 			aa := vabX*vabX + vabZ*vabZ
 			if aa >= eps {
-				bb := vabX*sx + vabZ*sz
-				dd := bb*bb - aa*cc
+				bb := vabX*cir.relX + vabZ*cir.relZ
+				dd := bb*bb - aa*cir.cc
 				if dd >= 0 {
 					aaInv := 1.0 / aa
 					rd := float32(math.Sqrt(float64(dd)))
@@ -353,27 +385,19 @@ func (q *ObstacleAvoidanceQuery) ProcessSample(vcand [3]float32, cs float32,
 
 		if seg.Touch {
 			// Special case when the agent is very close to the segment.
-			sdir := vecSub(seg.Q, seg.P)
-			var snorm [3]float32
-			snorm[0] = -sdir[2]
-			snorm[2] = sdir[0]
 			// If the velocity is pointing towards the segment, no collision.
-			if vecDot2D(snorm, vcand) < 0 {
+			if seg.snormX*vcand[0]+seg.snormZ*vcand[2] < 0 {
 				continue
 			}
 			// Else immediate collision.
 			htmin = 0
 		} else {
 			// Inline isectRaySeg — fully inlined to avoid [3]float32 temps
-			vx := seg.Q[0] - seg.P[0]
-			vz := seg.Q[2] - seg.P[2]
-			wx := pos[0] - seg.P[0]
-			wz := pos[2] - seg.P[2]
-			d := vcand[0]*vz - vcand[2]*vx
+			d := vcand[0]*seg.vz - vcand[2]*seg.vx
 			if float32(math.Abs(float64(d))) < 1e-6 {
 				continue
 			}
-			nx := vcand[0]*wz - vcand[2]*wx
+			nx := vcand[0]*seg.wz - vcand[2]*seg.wx
 			htmin = -nx / d
 			if htmin < 0 {
 				continue
@@ -415,6 +439,7 @@ func (q *ObstacleAvoidanceQuery) SampleVelocityGrid(pos [3]float32, rad, vmax fl
 	params *ObstacleAvoidanceParams, debug *ObstacleAvoidanceDebugData) ([3]float32, int) {
 
 	q.prepare(pos, dvel)
+	q.prepareSampleCache(pos, rad)
 
 	q.params = *params
 	q.invHorizTime = 1.0 / q.params.HorizTime
@@ -450,7 +475,7 @@ func (q *ObstacleAvoidanceQuery) SampleVelocityGrid(pos [3]float32, rad, vmax fl
 				continue
 			}
 
-			penalty := q.ProcessSample(vcand, cs, pos, rad, vel, dvel, minPenalty, debug)
+			penalty := q.processSamplePrepared(vcand, cs, vel, dvel, minPenalty, debug)
 			ns++
 			if penalty < minPenalty {
 				minPenalty = penalty
@@ -468,6 +493,7 @@ func (q *ObstacleAvoidanceQuery) SampleVelocityAdaptive(pos [3]float32, rad, vma
 	params *ObstacleAvoidanceParams, debug *ObstacleAvoidanceDebugData) ([3]float32, int) {
 
 	q.prepare(pos, dvel)
+	q.prepareSampleCache(pos, rad)
 
 	q.params = *params
 	q.invHorizTime = 1.0 / q.params.HorizTime
@@ -485,7 +511,11 @@ func (q *ObstacleAvoidanceQuery) SampleVelocityAdaptive(pos [3]float32, rad, vma
 	}
 
 	// Build sampling pattern aligned to desired velocity.
-	pat := make([]float32, (MaxPatternDivs*MaxPatternRings+1)*2)
+	patternSize := (MaxPatternDivs*MaxPatternRings + 1) * 2
+	if len(q.pattern) < patternSize {
+		q.pattern = make([]float32, patternSize)
+	}
+	pat := q.pattern[:patternSize]
 	npat := 0
 
 	ndivs := int(q.params.AdaptiveDivs)
@@ -562,7 +592,7 @@ func (q *ObstacleAvoidanceQuery) SampleVelocityAdaptive(pos [3]float32, rad, vma
 				continue
 			}
 
-			penalty := q.ProcessSample(vcand, cr/10, pos, rad, vel, dvel, minPenalty, debug)
+			penalty := q.processSamplePrepared(vcand, cr/10, vel, dvel, minPenalty, debug)
 			ns++
 			if penalty < minPenalty {
 				minPenalty = penalty

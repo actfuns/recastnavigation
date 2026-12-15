@@ -415,10 +415,24 @@ func DistancePtPolyEdgesSqr(pt [3]float32, verts []float32, nverts int, ed, et [
 			(pt[0] < (vj[0]-vi[0])*(pt[2]-vi[2])/(vj[2]-vi[2])+vi[0]) {
 			c = !c
 		}
-		ed[j], et[j] = DistancePtSegSqr2D(pt,
-			[3]float32{vj[0], vj[1], vj[2]},
-			[3]float32{vi[0], vi[1], vi[2]},
-		)
+		pqx := vi[0] - vj[0]
+		pqz := vi[2] - vj[2]
+		dx := pt[0] - vj[0]
+		dz := pt[2] - vj[2]
+		d := pqx*pqx + pqz*pqz
+		t := pqx*dx + pqz*dz
+		if d > 0 {
+			t /= d
+		}
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+		dx = vj[0] + t*pqx - pt[0]
+		dz = vj[2] + t*pqz - pt[2]
+		ed[j] = dx*dx + dz*dz
+		et[j] = t
 	}
 	return c
 }

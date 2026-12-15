@@ -2,6 +2,8 @@ package detour_crowd
 
 import (
 	"testing"
+
+	"github.com/actfuns/recastnavigation/detour"
 )
 
 func TestMergeCorridorStartMoved(t *testing.T) {
@@ -121,4 +123,38 @@ func TestMergeCorridorStartMoved(t *testing.T) {
 			}
 		}
 	})
+}
+
+func BenchmarkPathCorridorFindCorners(b *testing.B) {
+	navQuery := createTestNavMeshQuery(b)
+	filter := detour.NewQueryFilter()
+	filter.IncludeFlags = 0xffff
+	for i := range filter.AreaCost {
+		filter.AreaCost[i] = 1.0
+	}
+	startPos := [3]float32{1, 0, 1}
+	endPos := [3]float32{9, 0, 9}
+	startRef, startNearest, _ := navQuery.FindNearestPoly(startPos, [3]float32{2, 4, 2}, filter)
+	endRef, endNearest, _ := navQuery.FindNearestPoly(endPos, [3]float32{2, 4, 2}, filter)
+	path := make([]detour.PolyRef, 256)
+	n, err := navQuery.FindPath(startRef, endRef, startNearest, endNearest, filter, path)
+	if err != nil || n == 0 {
+		b.Fatal("FindPath failed")
+	}
+	corridor := NewPathCorridor()
+	if !corridor.Init(256) {
+		b.Fatal("Init failed")
+	}
+	corridor.Reset(startRef, startNearest)
+	corridor.SetCorridor(endNearest, path[:n], n)
+	var verts [CrowdAgentMaxCorners * 3]float32
+	var flags [CrowdAgentMaxCorners]uint8
+	var refs [CrowdAgentMaxCorners]detour.PolyRef
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if cnt := corridor.FindCorners(verts[:], flags[:], refs[:], CrowdAgentMaxCorners, navQuery, filter); cnt <= 0 {
+			b.Fatal("empty corners")
+		}
+	}
 }

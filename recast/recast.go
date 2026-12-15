@@ -23,13 +23,19 @@ const (
 
 // CalcBounds calculates the bounding box of an array of vertices.
 func CalcBounds(verts []float32, numVerts int) (minBounds, maxBounds [3]float32) {
-	minBounds = [3]float32{verts[0], verts[1], verts[2]}
-	maxBounds = [3]float32{verts[0], verts[1], verts[2]}
+	minX, minY, minZ := verts[0], verts[1], verts[2]
+	maxX, maxY, maxZ := verts[0], verts[1], verts[2]
 	for i := 1; i < numVerts; i++ {
-		v := [3]float32{verts[i*3], verts[i*3+1], verts[i*3+2]}
-		minBounds = Vmin(minBounds, v)
-		maxBounds = Vmax(maxBounds, v)
+		off := i * 3
+		minX = min(minX, verts[off])
+		minY = min(minY, verts[off+1])
+		minZ = min(minZ, verts[off+2])
+		maxX = max(maxX, verts[off])
+		maxY = max(maxY, verts[off+1])
+		maxZ = max(maxZ, verts[off+2])
 	}
+	minBounds = [3]float32{minX, minY, minZ}
+	maxBounds = [3]float32{maxX, maxY, maxZ}
 	return
 }
 
@@ -58,12 +64,20 @@ func MarkWalkableTriangles(ctx context.Context, walkableSlopeAngle float32, vert
 	walkableThr := float32(math.Cos(float64(walkableSlopeAngle / 180.0 * Pi)))
 
 	for i := 0; i < numTris; i++ {
-		tri := tris[i*3 : i*3+3]
-		v0 := [3]float32{verts[tri[0]*3], verts[tri[0]*3+1], verts[tri[0]*3+2]}
-		v1 := [3]float32{verts[tri[1]*3], verts[tri[1]*3+1], verts[tri[1]*3+2]}
-		v2 := [3]float32{verts[tri[2]*3], verts[tri[2]*3+1], verts[tri[2]*3+2]}
-		norm := CalcTriNormal(v0, v1, v2)
-		if norm[1] > walkableThr {
+		i0 := tris[i*3+0] * 3
+		i1 := tris[i*3+1] * 3
+		i2 := tris[i*3+2] * 3
+		e0x := verts[i1+0] - verts[i0+0]
+		e0y := verts[i1+1] - verts[i0+1]
+		e0z := verts[i1+2] - verts[i0+2]
+		e1x := verts[i2+0] - verts[i0+0]
+		e1y := verts[i2+1] - verts[i0+1]
+		e1z := verts[i2+2] - verts[i0+2]
+		nx := e0y*e1z - e0z*e1y
+		ny := e0z*e1x - e0x*e1z
+		nz := e0x*e1y - e0y*e1x
+		d := 1.0 / Sqrt(Sqr(nx)+Sqr(ny)+Sqr(nz))
+		if ny*d > walkableThr {
 			triAreaIDs[i] = WalkableArea
 		}
 	}
@@ -74,12 +88,20 @@ func ClearUnwalkableTriangles(ctx context.Context, walkableSlopeAngle float32, v
 	walkableLimitY := float32(math.Cos(float64(walkableSlopeAngle / 180.0 * Pi)))
 
 	for i := 0; i < numTris; i++ {
-		tri := tris[i*3 : i*3+3]
-		v0 := [3]float32{verts[tri[0]*3], verts[tri[0]*3+1], verts[tri[0]*3+2]}
-		v1 := [3]float32{verts[tri[1]*3], verts[tri[1]*3+1], verts[tri[1]*3+2]}
-		v2 := [3]float32{verts[tri[2]*3], verts[tri[2]*3+1], verts[tri[2]*3+2]}
-		faceNormal := CalcTriNormal(v0, v1, v2)
-		if faceNormal[1] <= walkableLimitY {
+		i0 := tris[i*3+0] * 3
+		i1 := tris[i*3+1] * 3
+		i2 := tris[i*3+2] * 3
+		e0x := verts[i1+0] - verts[i0+0]
+		e0y := verts[i1+1] - verts[i0+1]
+		e0z := verts[i1+2] - verts[i0+2]
+		e1x := verts[i2+0] - verts[i0+0]
+		e1y := verts[i2+1] - verts[i0+1]
+		e1z := verts[i2+2] - verts[i0+2]
+		nx := e0y*e1z - e0z*e1y
+		ny := e0z*e1x - e0x*e1z
+		nz := e0x*e1y - e0y*e1x
+		d := 1.0 / Sqrt(Sqr(nx)+Sqr(ny)+Sqr(nz))
+		if ny*d <= walkableLimitY {
 			triAreaIDs[i] = NullArea
 		}
 	}

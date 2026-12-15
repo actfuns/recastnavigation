@@ -163,7 +163,7 @@ func (q *NavMeshQuery) Init(nav *NavMesh, maxNodes int) error {
 		return ErrInvalidParam
 	}
 	q.OpenList = NewNodeQueue(maxNodes)
-	q.TinyNodePool, err = NewNodePool(512, int(NextPow2(uint32(512/4))))
+	q.TinyNodePool, err = NewNodePool(64, 32)
 	if err != nil {
 		return ErrInvalidParam
 	}
@@ -868,7 +868,9 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 	q.TinyNodePool.Clear()
 
 	const maxStack = 48
-	stack := make([]*Node, 0, maxStack)
+	var stack [maxStack]*Node
+	stackHead := 0
+	stackCount := 0
 
 	startNode := q.TinyNodePool.GetNode(startRef, 0)
 	if startNode == nil {
@@ -879,7 +881,8 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 	startNode.Total = 0
 	startNode.ID = startRef
 	startNode.Flags = NodeClosed
-	stack = append(stack, startNode)
+	stack[stackCount] = startNode
+	stackCount++
 
 	bestPos := startPos
 	bestDist := float32(math.MaxFloat32)
@@ -893,10 +896,14 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 
 	var verts [VertsPerPolygon * 3]float32
 
-	for len(stack) > 0 {
+	for stackCount > 0 {
 		// Pop front.
-		curNode := stack[0]
-		stack = stack[1:]
+		curNode := stack[stackHead]
+		stackHead++
+		if stackHead == maxStack {
+			stackHead = 0
+		}
+		stackCount--
 
 		// Get poly and tile.
 		curRef := curNode.ID
@@ -919,7 +926,8 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 		for i, j := 0, nverts-1; i < nverts; j, i = i, i+1 {
 			// Find links to neighbours.
 			const maxNeis = 8
-			neis := make([]PolyRef, 0, maxNeis)
+			var neis [maxNeis]PolyRef
+			nneis := 0
 
 			if curPoly.Neis[j]&ExtLink != 0 {
 				// Tile border.
@@ -929,8 +937,9 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 						if link.Ref != 0 {
 							neiTile, neiPoly := q.Nav.GetTileAndPolyByRefUnsafe(link.Ref)
 							if filter.PassFilter(link.Ref, neiTile, neiPoly) {
-								if len(neis) < maxNeis {
-									neis = append(neis, link.Ref)
+								if nneis < maxNeis {
+									neis[nneis] = link.Ref
+									nneis++
 								}
 							}
 						}
@@ -941,11 +950,14 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 				idx := uint32(curPoly.Neis[j] - 1)
 				ref := q.Nav.GetPolyRefBase(curTile) | PolyRef(idx)
 				if filter.PassFilter(ref, curTile, &curTile.Polys[idx]) {
-					neis = append(neis, ref)
+					if nneis < maxNeis {
+						neis[nneis] = ref
+						nneis++
+					}
 				}
 			}
 
-			if len(neis) == 0 {
+			if nneis == 0 {
 				// Wall edge, calc distance.
 				vj := Vcopy(verts[j*3 : j*3+3])
 				vi := Vcopy(verts[i*3 : i*3+3])
@@ -957,7 +969,7 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 					bestNode = curNode
 				}
 			} else {
-				for k := 0; k < len(neis); k++ {
+				for k := 0; k < nneis; k++ {
 					// Skip if no node can be allocated.
 					neighbourNode := q.TinyNodePool.GetNode(neis[k], 0)
 					if neighbourNode == nil {
@@ -977,10 +989,15 @@ func (q *NavMeshQuery) MoveAlongSurface(startRef PolyRef, startPos, endPos [3]fl
 					}
 
 					// Mark as the node as visited and push to queue.
-					if len(stack) < maxStack {
+					if stackCount < maxStack {
 						neighbourNode.Pidx = q.TinyNodePool.GetNodeIdx(curNode)
 						neighbourNode.Flags |= NodeClosed
-						stack = append(stack, neighbourNode)
+						tail := stackHead + stackCount
+						if tail >= maxStack {
+							tail -= maxStack
+						}
+						stack[tail] = neighbourNode
+						stackCount++
 					}
 				}
 			}
@@ -1353,7 +1370,24 @@ func (q *NavMeshQuery) FindPolysAroundCircle(startRef PolyRef, centerPos [3]floa
 			}
 
 			// If the circle is not touching the next polygon, skip it.
-			distSqr, _ := distPtSegSqr2D(centerPos, va, vb)
+			dx := vb[0] - va[0]
+			dz := vb[2] - va[2]
+			var t float32
+			if dx*dx+dz*dz < 1e-6 {
+				t = 0
+			} else {
+				t = ((centerPos[0]-va[0])*dx + (centerPos[2]-va[2])*dz) / (dx*dx + dz*dz)
+				if t < 0 {
+					t = 0
+				} else if t > 1 {
+					t = 1
+				}
+			}
+			closestX := va[0] + t*dx
+			closestZ := va[2] + t*dz
+			dx = centerPos[0] - closestX
+			dz = centerPos[2] - closestZ
+			distSqr := dx*dx + dz*dz
 			if distSqr > radiusSqr {
 				continue
 			}
@@ -1692,8 +1726,11 @@ func (q *NavMeshQuery) FindLocalNeighbourhood(startRef PolyRef, centerPos [3]flo
 	startNode.Flags = NodeClosed
 
 	const maxStack = 48
-	stack := make([]*Node, 0, maxStack)
-	stack = append(stack, startNode)
+	var stack [maxStack]*Node
+	stackHead := 0
+	stackCount := 0
+	stack[stackCount] = startNode
+	stackCount++
 
 	radiusSqr := radius * radius
 
@@ -1713,10 +1750,14 @@ func (q *NavMeshQuery) FindLocalNeighbourhood(startRef PolyRef, centerPos [3]flo
 		status = ErrBufferTooSmall
 	}
 
-	for len(stack) > 0 {
+	for stackCount > 0 {
 		// Pop front (BFS: use as a queue).
-		curNode := stack[0]
-		stack = stack[1:]
+		curNode := stack[stackHead]
+		stackHead++
+		if stackHead == maxStack {
+			stackHead = 0
+		}
+		stackCount--
 
 		curRef := curNode.ID
 		curTile, curPoly := q.Nav.GetTileAndPolyByRefUnsafe(curRef)
@@ -1756,7 +1797,24 @@ func (q *NavMeshQuery) FindLocalNeighbourhood(startRef PolyRef, centerPos [3]flo
 			}
 
 			// If the circle is not touching the next polygon, skip it.
-			distSqr, _ := distPtSegSqr2D(centerPos, va, vb)
+			dx := vb[0] - va[0]
+			dz := vb[2] - va[2]
+			var t float32
+			if dx*dx+dz*dz < 1e-6 {
+				t = 0
+			} else {
+				t = ((centerPos[0]-va[0])*dx + (centerPos[2]-va[2])*dz) / (dx*dx + dz*dz)
+				if t < 0 {
+					t = 0
+				} else if t > 1 {
+					t = 1
+				}
+			}
+			closestX := va[0] + t*dx
+			closestZ := va[2] + t*dz
+			dx = centerPos[0] - closestX
+			dz = centerPos[2] - closestZ
+			distSqr := dx*dx + dz*dz
 			if distSqr > radiusSqr {
 				continue
 			}
@@ -1821,8 +1879,13 @@ func (q *NavMeshQuery) FindLocalNeighbourhood(startRef PolyRef, centerPos [3]flo
 				status = ErrBufferTooSmall
 			}
 
-			if len(stack) < maxStack {
-				stack = append(stack, neighbourNode)
+			if stackCount < maxStack {
+				tail := stackHead + stackCount
+				if tail >= maxStack {
+					tail -= maxStack
+				}
+				stack[tail] = neighbourNode
+				stackCount++
 			}
 		}
 	}
@@ -2108,10 +2171,10 @@ func (q *NavMeshQuery) FindRandomPoint(filter *QueryFilter, randomFunc func() fl
 		copy(verts[j*3:j*3+3], hitTile.Verts[poly.Verts[j]*3:poly.Verts[j]*3+3])
 	}
 
-	areas := make([]float32, nv)
+	var areas [VertsPerPolygon]float32
 	s := randomFunc()
 	t := randomFunc()
-	resultPt := RandomPointInConvexPoly(verts[:], nv, areas, s, t)
+	resultPt := RandomPointInConvexPoly(verts[:], nv, areas[:nv], s, t)
 
 	// Project point onto polygon to get proper height.
 	closest, _, _ := q.ClosestPointOnPoly(polyRef, resultPt)
@@ -2212,7 +2275,24 @@ func (q *NavMeshQuery) FindRandomPointAroundCircle(startRef PolyRef, centerPos [
 			}
 
 			// If the circle is not touching the next polygon, skip it.
-			distSqr, _ := distPtSegSqr2D(centerPos, va, vb)
+			dx := vb[0] - va[0]
+			dz := vb[2] - va[2]
+			var t float32
+			if dx*dx+dz*dz < 1e-6 {
+				t = 0
+			} else {
+				t = ((centerPos[0]-va[0])*dx + (centerPos[2]-va[2])*dz) / (dx*dx + dz*dz)
+				if t < 0 {
+					t = 0
+				} else if t > 1 {
+					t = 1
+				}
+			}
+			closestX := va[0] + t*dx
+			closestZ := va[2] + t*dz
+			dx = centerPos[0] - closestX
+			dz = centerPos[2] - closestZ
+			distSqr := dx*dx + dz*dz
 			if distSqr > radiusSqr {
 				continue
 			}
@@ -2260,10 +2340,10 @@ func (q *NavMeshQuery) FindRandomPointAroundCircle(startRef PolyRef, centerPos [
 	for j := 0; j < nv; j++ {
 		copy(verts[j*3:j*3+3], randomTile.Verts[randomPoly.Verts[j]*3:randomPoly.Verts[j]*3+3])
 	}
-	areas := make([]float32, nv)
+	var areas [VertsPerPolygon]float32
 	s := randomFunc()
 	t := randomFunc()
-	resultPt := RandomPointInConvexPoly(verts[:], nv, areas, s, t)
+	resultPt := RandomPointInConvexPoly(verts[:], nv, areas[:nv], s, t)
 
 	// Project point onto polygon to get proper height.
 	closest, _, _ := q.ClosestPointOnPoly(randomPolyRef, resultPt)

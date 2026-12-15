@@ -3,6 +3,7 @@ package recast
 import (
 	"context"
 	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -647,5 +648,430 @@ func TestErodeAndMarkAreas(t *testing.T) {
 			t.Fatalf("ErodeWalkableArea after median filter failed: %v", err)
 		}
 		t.Log("median filter + erode completed successfully")
+	})
+}
+
+func TestCppRecastParityMatrix(t *testing.T) {
+	cases := []struct {
+		name        string
+		rows, cols  int
+		wantConts   int
+		wantVerts   int
+		wantPolys   int
+		wantDMeshes int
+		wantDVerts  int
+		wantDTris   int
+	}{
+		{"p1_8x10", 8, 10, 1, 4, 1, 1, 4, 2},
+		{"p2_15x11", 15, 11, 1, 6, 2, 2, 8, 4},
+		{"p3_20x20", 20, 20, 1, 8, 3, 3, 12, 6},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			verts := make([]float32, 0, (c.rows+1)*(c.cols+1)*3)
+			for z := 0; z <= c.rows; z++ {
+				for x := 0; x <= c.cols; x++ {
+					h := float32(((x*3 + z*5 + 1) % 3)) * 0.25
+					verts = append(verts, float32(x), h, float32(z))
+				}
+			}
+			tris := make([]int, 0, c.rows*c.cols*6)
+			for z := 0; z < c.rows; z++ {
+				for x := 0; x < c.cols; x++ {
+					i := z*(c.cols+1) + x
+					tris = append(tris, i, i+c.cols+2, i+1, i, i+c.cols+1, i+c.cols+2)
+				}
+			}
+			nV := (c.rows + 1) * (c.cols + 1)
+			nT := c.rows * c.cols * 2
+			ctx := context.Background()
+			areas := make([]uint8, nT)
+			MarkWalkableTriangles(ctx, 45, verts, nV, tris, nT, areas)
+			bmin, bmax := CalcBounds(verts, nV)
+			w, h := CalcGridSize(bmin, bmax, 1)
+			hf := CreateHeightfield(ctx, w, h, bmin, bmax, 1, 0.2)
+			if err := RasterizeTriangles(ctx, verts, nV, tris, areas, nT, hf, 2); err != nil {
+				t.Fatalf("RasterizeTriangles: %v", err)
+			}
+			chf, err := BuildCompactHeightfield(ctx, 3, 2, hf)
+			if err != nil {
+				t.Fatalf("BuildCompactHeightfield: %v", err)
+			}
+			if err := ErodeWalkableArea(ctx, 1, chf); err != nil {
+				t.Fatalf("ErodeWalkableArea: %v", err)
+			}
+			BuildDistanceField(ctx, chf)
+			if !BuildRegions(ctx, chf, 0, 2, 4) {
+				t.Fatal("BuildRegions failed")
+			}
+			cset := BuildContours(ctx, chf, 1.3, 12, int(ContourTessWallEdges|ContourTessAreaEdges))
+			if cset == nil {
+				t.Fatal("BuildContours nil")
+			}
+			if cset.Nconts != c.wantConts {
+				t.Fatalf("nconts = %d, want %d", cset.Nconts, c.wantConts)
+			}
+			mesh := &PolyMesh{}
+			BuildPolyMesh(cset, 6, mesh)
+			if mesh.Nverts != c.wantVerts || mesh.Npolys != c.wantPolys {
+				t.Fatalf("mesh = (%d verts, %d polys), want (%d, %d)", mesh.Nverts, mesh.Npolys, c.wantVerts, c.wantPolys)
+			}
+			dmesh := &PolyMeshDetail{}
+			if !BuildPolyMeshDetail(ctx, mesh, chf, 6, 1, dmesh) {
+				t.Fatal("BuildPolyMeshDetail failed")
+			}
+			if dmesh.Nmeshes != c.wantDMeshes || dmesh.Nverts != c.wantDVerts || dmesh.Ntris != c.wantDTris {
+				t.Fatalf("detail = (%d meshes, %d verts, %d tris), want (%d, %d, %d)",
+					dmesh.Nmeshes, dmesh.Nverts, dmesh.Ntris, c.wantDMeshes, c.wantDVerts, c.wantDTris)
+			}
+		})
+	}
+}
+
+func makeTerrainGrid(rows, cols int, cellSize, amplitude float32, seed int64) (verts []float32, tris []int, nVerts, nTris int) {
+	rng := rand.New(rand.NewSource(seed))
+	phases := make([]float32, 4)
+	for i := range phases {
+		phases[i] = float32(rng.Float64() * 2 * math.Pi)
+	}
+	verts = make([]float32, 0, (rows+1)*(cols+1)*3)
+	for z := 0; z <= rows; z++ {
+		for x := 0; x <= cols; x++ {
+			fx := float32(x) * cellSize
+			fz := float32(z) * cellSize
+			h := amplitude * (0.55*float32(math.Sin(float64(fx+phases[0])))*float32(math.Cos(float64(fz+phases[1]))) +
+				0.45*float32(math.Sin(float64(fx*0.5+fz*0.7+phases[2]))))
+			verts = append(verts, fx, h, fz)
+		}
+	}
+	tris = make([]int, 0, rows*cols*6)
+	for z := 0; z < rows; z++ {
+		for x := 0; x < cols; x++ {
+			i := z*(cols+1) + x
+			tris = append(tris, i, i+cols+2, i+1, i, i+cols+1, i+cols+2)
+		}
+	}
+	return verts, tris, (rows + 1) * (cols + 1), rows * cols * 2
+}
+
+type recastBuildConfig struct {
+	cs, ch          float32
+	walkableHeight  int
+	walkableClimb   int
+	erodeRadius     int
+	borderSize      int
+	minRegionArea   int
+	mergeRegionArea int
+	maxError        float32
+	maxEdgeLen      int
+	buildFlags      int
+	sampleDist      float32
+	sampleMaxError  float32
+	nvp             int
+}
+
+func runStressPipeline(t *testing.T, verts []float32, tris []int, nVerts, nTris int, cfg recastBuildConfig) (*PolyMesh, *PolyMeshDetail) {
+	t.Helper()
+	ctx := context.Background()
+	areas := make([]uint8, nTris)
+	MarkWalkableTriangles(ctx, 45, verts, nVerts, tris, nTris, areas)
+	bmin, bmax := CalcBounds(verts, nVerts)
+	w, h := CalcGridSize(bmin, bmax, cfg.cs)
+	if w <= 0 || h <= 0 {
+		t.Fatalf("invalid grid size %dx%d", w, h)
+	}
+	solid := CreateHeightfield(ctx, w, h, bmin, bmax, cfg.cs, cfg.ch)
+	if err := RasterizeTriangles(ctx, verts, nVerts, tris, areas, nTris, solid, cfg.walkableClimb); err != nil {
+		t.Fatalf("RasterizeTriangles: %v", err)
+	}
+	chf, err := BuildCompactHeightfield(ctx, cfg.walkableHeight, cfg.walkableClimb, solid)
+	if err != nil {
+		t.Fatalf("BuildCompactHeightfield: %v", err)
+	}
+	if chf.SpanCount == 0 {
+		t.Fatalf("empty compact heightfield")
+	}
+	if cfg.erodeRadius > 0 {
+		if err := ErodeWalkableArea(ctx, cfg.erodeRadius, chf); err != nil {
+			t.Fatalf("ErodeWalkableArea: %v", err)
+		}
+	}
+	BuildDistanceField(ctx, chf)
+	if !BuildRegions(ctx, chf, cfg.borderSize, cfg.minRegionArea, cfg.mergeRegionArea) {
+		t.Fatalf("BuildRegions failed")
+	}
+	cset := BuildContours(ctx, chf, cfg.maxError, cfg.maxEdgeLen, cfg.buildFlags)
+	if cset == nil || cset.Nconts == 0 {
+		t.Fatalf("BuildContours returned no contours")
+	}
+	mesh := &PolyMesh{}
+	BuildPolyMesh(cset, cfg.nvp, mesh)
+	if mesh.Npolys == 0 || mesh.Nverts == 0 {
+		t.Fatalf("BuildPolyMesh returned empty mesh: verts=%d polys=%d", mesh.Nverts, mesh.Npolys)
+	}
+	dmesh := &PolyMeshDetail{}
+	if !BuildPolyMeshDetail(ctx, mesh, chf, cfg.sampleDist, cfg.sampleMaxError, dmesh) {
+		t.Fatalf("BuildPolyMeshDetail failed")
+	}
+	if dmesh.Nmeshes != mesh.Npolys {
+		t.Fatalf("detail mesh count %d != poly count %d", dmesh.Nmeshes, mesh.Npolys)
+	}
+	for i := 0; i < dmesh.Nmeshes; i++ {
+		base := i * 4
+		vb := int(dmesh.Meshes[base+0])
+		vc := int(dmesh.Meshes[base+1])
+		tb := int(dmesh.Meshes[base+2])
+		tc := int(dmesh.Meshes[base+3])
+		if vb+vc > dmesh.Nverts || tb+tc > dmesh.Ntris {
+			t.Fatalf("detail mesh %d out of bounds: vb=%d vc=%d tb=%d tc=%d nverts=%d ntris=%d",
+				i, vb, vc, tb, tc, dmesh.Nverts, dmesh.Ntris)
+		}
+	}
+	return mesh, dmesh
+}
+
+func TestStressRecastPipelineVariants(t *testing.T) {
+	cases := []struct {
+		name       string
+		rows, cols int
+		cellSize   float32
+		amp        float32
+		cfg        recastBuildConfig
+	}{
+		{"tiny_flat", 6, 8, 1.0, 0.0, recastBuildConfig{cs: 1.0, ch: 0.2, walkableHeight: 2, walkableClimb: 1, erodeRadius: 0, borderSize: 0, minRegionArea: 2, mergeRegionArea: 2, maxError: 1.3, maxEdgeLen: 8, buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges), sampleDist: 4, sampleMaxError: 1, nvp: 6}},
+		{"odd_hilly", 11, 7, 0.75, 0.25, recastBuildConfig{cs: 0.75, ch: 0.25, walkableHeight: 2, walkableClimb: 1, erodeRadius: 1, borderSize: 1, minRegionArea: 2, mergeRegionArea: 4, maxError: 1.3, maxEdgeLen: 10, buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges), sampleDist: 4, sampleMaxError: 1, nvp: 6}},
+		{"slopes_16x16", 16, 16, 1.0, 0.6, recastBuildConfig{cs: 1.0, ch: 0.2, walkableHeight: 3, walkableClimb: 2, erodeRadius: 2, borderSize: 0, minRegionArea: 4, mergeRegionArea: 8, maxError: 1.5, maxEdgeLen: 12, buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges), sampleDist: 6, sampleMaxError: 1.2, nvp: 6}},
+		{"wide_24x9", 24, 9, 0.5, 0.12, recastBuildConfig{cs: 0.5, ch: 0.1, walkableHeight: 2, walkableClimb: 1, erodeRadius: 1, borderSize: 0, minRegionArea: 2, mergeRegionArea: 2, maxError: 1.1, maxEdgeLen: 16, buildFlags: int(ContourTessWallEdges), sampleDist: 3, sampleMaxError: 0.7, nvp: 6}},
+		{"monotone_regions", 12, 12, 1.0, 0.4, recastBuildConfig{cs: 1.0, ch: 0.2, walkableHeight: 2, walkableClimb: 1, erodeRadius: 0, borderSize: 2, minRegionArea: 2, mergeRegionArea: 4, maxError: 1.3, maxEdgeLen: 12, buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges), sampleDist: 5, sampleMaxError: 1, nvp: 6}},
+	}
+	for idx, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			verts, tris, nVerts, nTris := makeTerrainGrid(c.rows, c.cols, c.cellSize, c.amp, int64(idx+1))
+			mesh, dmesh := runStressPipeline(t, verts, tris, nVerts, nTris, c.cfg)
+			if mesh.Npolys == 0 || dmesh.Ntris == 0 {
+				t.Fatalf("empty result")
+			}
+		})
+	}
+}
+
+func TestStressRecastDeterminism(t *testing.T) {
+	for _, seed := range []int64{7, 19} {
+		verts, tris, nVerts, nTris := makeTerrainGrid(14, 18, 0.8, 0.35, seed)
+		cfg := recastBuildConfig{cs: 0.8, ch: 0.2, walkableHeight: 2, walkableClimb: 1, erodeRadius: 1, borderSize: 0, minRegionArea: 2, mergeRegionArea: 4, maxError: 1.3, maxEdgeLen: 12, buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges), sampleDist: 5, sampleMaxError: 1, nvp: 6}
+		m1, d1 := runStressPipeline(t, verts, tris, nVerts, nTris, cfg)
+		m2, d2 := runStressPipeline(t, verts, tris, nVerts, nTris, cfg)
+		if m1.Nverts != m2.Nverts || m1.Npolys != m2.Npolys {
+			t.Fatalf("seed %d: poly mesh counts differ", seed)
+		}
+		if len(m1.Verts) != len(m2.Verts) || len(m1.Polys) != len(m2.Polys) || len(m1.Regs) != len(m2.Regs) || len(m1.Areas) != len(m2.Areas) {
+			t.Fatalf("seed %d: poly mesh slice sizes differ", seed)
+		}
+		for i := range m1.Verts {
+			if m1.Verts[i] != m2.Verts[i] {
+				t.Fatalf("seed %d: mesh vert %d differs", seed, i)
+			}
+		}
+		for i := range m1.Polys {
+			if m1.Polys[i] != m2.Polys[i] {
+				t.Fatalf("seed %d: mesh poly %d differs", seed, i)
+			}
+		}
+		if d1.Nmeshes != d2.Nmeshes || d1.Nverts != d2.Nverts || d1.Ntris != d2.Ntris {
+			t.Fatalf("seed %d: detail counts differ", seed)
+		}
+		for i := range d1.Verts {
+			if d1.Verts[i] != d2.Verts[i] {
+				t.Fatalf("seed %d: detail vert %d differs", seed, i)
+			}
+		}
+		for i := range d1.Tris {
+			if d1.Tris[i] != d2.Tris[i] {
+				t.Fatalf("seed %d: detail tri %d differs", seed, i)
+			}
+		}
+	}
+}
+
+type recastBenchInput struct {
+	verts []float32
+	tris  []int
+	areas []uint8
+	nV    int
+	nT    int
+}
+
+func makeRecastBenchInput(rows, cols int, cellSize, amplitude float32) recastBenchInput {
+	verts := make([]float32, 0, (rows+1)*(cols+1)*3)
+	for z := 0; z <= rows; z++ {
+		for x := 0; x <= cols; x++ {
+			fx := float32(x) * cellSize
+			fz := float32(z) * cellSize
+			h := amplitude * (0.55*float32(math.Sin(float64(fx*0.37+0.3)))*float32(math.Cos(float64(fz*0.29+0.7))) +
+				0.45*float32(math.Sin(float64(fx*0.21+fz*0.33+1.1))))
+			verts = append(verts, fx, h, fz)
+		}
+	}
+	tris := make([]int, 0, rows*cols*6)
+	for z := 0; z < rows; z++ {
+		for x := 0; x < cols; x++ {
+			i := z*(cols+1) + x
+			tris = append(tris, i, i+cols+2, i+1, i, i+cols+1, i+cols+2)
+		}
+	}
+	nT := rows * cols * 2
+	return recastBenchInput{verts: verts, tris: tris, areas: make([]uint8, nT), nV: (rows + 1) * (cols + 1), nT: nT}
+}
+
+func benchRecastPipeline(b *testing.B, rows, cols int, cellSize, amplitude float32) {
+	in := makeRecastBenchInput(rows, cols, cellSize, amplitude)
+	ctx := context.Background()
+	cfg := recastBuildConfig{
+		cs: cellSize, ch: 0.2, walkableHeight: 3, walkableClimb: 2,
+		erodeRadius: 1, borderSize: 0, minRegionArea: 2, mergeRegionArea: 4,
+		maxError: 1.3, maxEdgeLen: 12,
+		buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges),
+		sampleDist: 6, sampleMaxError: 1, nvp: 6,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for k := 0; k < b.N; k++ {
+		MarkWalkableTriangles(ctx, 45, in.verts, in.nV, in.tris, in.nT, in.areas)
+		bmin, bmax := CalcBounds(in.verts, in.nV)
+		w, h := CalcGridSize(bmin, bmax, cfg.cs)
+		hf := CreateHeightfield(ctx, w, h, bmin, bmax, cfg.cs, cfg.ch)
+		if err := RasterizeTriangles(ctx, in.verts, in.nV, in.tris, in.areas, in.nT, hf, cfg.walkableClimb); err != nil {
+			b.Fatal(err)
+		}
+		chf, err := BuildCompactHeightfield(ctx, cfg.walkableHeight, cfg.walkableClimb, hf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := ErodeWalkableArea(ctx, cfg.erodeRadius, chf); err != nil {
+			b.Fatal(err)
+		}
+		BuildDistanceField(ctx, chf)
+		if !BuildRegions(ctx, chf, cfg.borderSize, cfg.minRegionArea, cfg.mergeRegionArea) {
+			b.Fatal("BuildRegions failed")
+		}
+		cset := BuildContours(ctx, chf, cfg.maxError, cfg.maxEdgeLen, cfg.buildFlags)
+		var mesh PolyMesh
+		BuildPolyMesh(cset, cfg.nvp, &mesh)
+		var dmesh PolyMeshDetail
+		if !BuildPolyMeshDetail(ctx, &mesh, chf, cfg.sampleDist, cfg.sampleMaxError, &dmesh) {
+			b.Fatal("BuildPolyMeshDetail failed")
+		}
+	}
+}
+
+func BenchmarkRecastPipeline(b *testing.B) {
+	cases := []struct {
+		name          string
+		rows, cols    int
+		cellSize, amp float32
+	}{
+		{"flat_20x20", 20, 20, 1.0, 0.0},
+		{"flat_60x60", 60, 60, 1.0, 0.0},
+		{"hilly_40x40", 40, 40, 1.0, 0.6},
+		{"hilly_60x60", 60, 60, 1.0, 0.6},
+		{"hilly_80x80", 80, 80, 1.0, 0.6},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			benchRecastPipeline(b, c.rows, c.cols, c.cellSize, c.amp)
+		})
+	}
+}
+
+func BenchmarkRecastRasterize(b *testing.B) {
+	cases := []struct {
+		name          string
+		rows, cols    int
+		cellSize, amp float32
+	}{
+		{"flat_40x40", 40, 40, 1.0, 0.0},
+		{"hilly_60x60", 60, 60, 1.0, 0.6},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			in := makeRecastBenchInput(c.rows, c.cols, c.cellSize, c.amp)
+			ctx := context.Background()
+			bmin, bmax := CalcBounds(in.verts, in.nV)
+			w, h := CalcGridSize(bmin, bmax, c.cellSize)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for k := 0; k < b.N; k++ {
+				MarkWalkableTriangles(ctx, 45, in.verts, in.nV, in.tris, in.nT, in.areas)
+				hf := CreateHeightfield(ctx, w, h, bmin, bmax, c.cellSize, 0.2)
+				if err := RasterizeTriangles(ctx, in.verts, in.nV, in.tris, in.areas, in.nT, hf, 2); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRecastDetailAndMesh(b *testing.B) {
+	in := makeRecastBenchInput(60, 60, 1.0, 0.6)
+	ctx := context.Background()
+	cfg := recastBuildConfig{
+		cs: 1.0, ch: 0.2, walkableHeight: 3, walkableClimb: 2,
+		erodeRadius: 1, borderSize: 0, minRegionArea: 2, mergeRegionArea: 4,
+		maxError: 1.3, maxEdgeLen: 12,
+		buildFlags: int(ContourTessWallEdges | ContourTessAreaEdges),
+		sampleDist: 6, sampleMaxError: 1, nvp: 6,
+	}
+	bmin, bmax := CalcBounds(in.verts, in.nV)
+	w, h := CalcGridSize(bmin, bmax, cfg.cs)
+	buildBase := func() (*CompactHeightfield, *ContourSet, *PolyMesh) {
+		MarkWalkableTriangles(ctx, 45, in.verts, in.nV, in.tris, in.nT, in.areas)
+		hf := CreateHeightfield(ctx, w, h, bmin, bmax, cfg.cs, cfg.ch)
+		if err := RasterizeTriangles(ctx, in.verts, in.nV, in.tris, in.areas, in.nT, hf, cfg.walkableClimb); err != nil {
+			b.Fatal(err)
+		}
+		chf, err := BuildCompactHeightfield(ctx, cfg.walkableHeight, cfg.walkableClimb, hf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := ErodeWalkableArea(ctx, cfg.erodeRadius, chf); err != nil {
+			b.Fatal(err)
+		}
+		BuildDistanceField(ctx, chf)
+		if !BuildRegions(ctx, chf, cfg.borderSize, cfg.minRegionArea, cfg.mergeRegionArea) {
+			b.Fatal("BuildRegions failed")
+		}
+		cset := BuildContours(ctx, chf, cfg.maxError, cfg.maxEdgeLen, cfg.buildFlags)
+		mesh := &PolyMesh{}
+		BuildPolyMesh(cset, cfg.nvp, mesh)
+		return chf, cset, mesh
+	}
+
+	b.Run("Contours", func(b *testing.B) {
+		chf, _, _ := buildBase()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for k := 0; k < b.N; k++ {
+			_ = BuildContours(ctx, chf, cfg.maxError, cfg.maxEdgeLen, cfg.buildFlags)
+		}
+	})
+	b.Run("PolyMesh", func(b *testing.B) {
+		_, cset, _ := buildBase()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for k := 0; k < b.N; k++ {
+			mesh := &PolyMesh{}
+			BuildPolyMesh(cset, cfg.nvp, mesh)
+		}
+	})
+	b.Run("PolyMeshDetail", func(b *testing.B) {
+		chf, _, mesh := buildBase()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for k := 0; k < b.N; k++ {
+			dmesh := &PolyMeshDetail{}
+			if !BuildPolyMeshDetail(ctx, mesh, chf, cfg.sampleDist, cfg.sampleMaxError, dmesh) {
+				b.Fatal("BuildPolyMeshDetail failed")
+			}
+		}
 	})
 }

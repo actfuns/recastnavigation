@@ -3,6 +3,7 @@ package detour_crowd
 import (
 	"errors"
 	"math"
+	"unsafe"
 
 	"github.com/actfuns/recastnavigation/detour"
 )
@@ -736,13 +737,21 @@ func (c *Crowd) SetFilter(i int, filter interface{}) {
 // --- Internal methods ---
 
 func (c *Crowd) getAgentIndex(agent *CrowdAgent) int {
-	// Calculate offset from the base of the agents array
-	for i := 0; i < c.maxAgents; i++ {
-		if &c.agents[i] == agent {
-			return i
-		}
+	if agent == nil || len(c.agents) == 0 {
+		return -1
 	}
-	return -1
+	base := uintptr(unsafe.Pointer(&c.agents[0]))
+	addr := uintptr(unsafe.Pointer(agent))
+	size := unsafe.Sizeof(CrowdAgent{})
+	offset := addr - base
+	if addr < base || offset%size != 0 {
+		return -1
+	}
+	idx := int(offset / size)
+	if idx >= len(c.agents) || &c.agents[idx] != agent {
+		return -1
+	}
+	return idx
 }
 
 func (c *Crowd) getFilter(queryFilterType uint8) *QueryFilter {
@@ -756,7 +765,8 @@ func (c *Crowd) getFilter(queryFilterType uint8) *QueryFilter {
 
 func (c *Crowd) updateMoveRequest(_ float32) {
 	const pathMaxAgents = 8
-	queue := make([]*CrowdAgent, 0, pathMaxAgents)
+	var queueBuf [pathMaxAgents]*CrowdAgent
+	queue := queueBuf[:0]
 
 	// Fire off new requests.
 	for i := 0; i < c.maxAgents; i++ {
@@ -776,7 +786,8 @@ func (c *Crowd) updateMoveRequest(_ float32) {
 
 			const maxRes = 32
 			var reqPos [3]float32
-			reqPath := make([]PolyRef, maxRes)
+			var reqPathBuf [maxRes]PolyRef
+			reqPath := reqPathBuf[:]
 			reqPathCount := 0
 
 			// Quick search towards the goal.
@@ -938,7 +949,8 @@ func (c *Crowd) updateTopologyOptimization(agents []*CrowdAgent, nagents int, dt
 
 	const optTimeThr = 0.5
 	const optMaxAgents = 1
-	queue := make([]*CrowdAgent, 0, optMaxAgents)
+	var queueBuf [optMaxAgents]*CrowdAgent
+	queue := queueBuf[:0]
 
 	for i := 0; i < nagents; i++ {
 		ag := agents[i]
@@ -1060,9 +1072,9 @@ func (c *Crowd) checkPathValidity(agents []*CrowdAgent, nagents int, dt float32)
 func (c *Crowd) getNeighbours(pos [3]float32, height, range_ float32, skip *CrowdAgent, result []CrowdNeighbour, maxResult int, agents []*CrowdAgent, _ int, grid *ProximityGrid) int {
 	n := 0
 	const maxNeis = 32
-	ids := make([]uint16, maxNeis)
+	var ids [maxNeis]uint16
 	nids := grid.QueryItems(pos[0]-range_, pos[2]-range_,
-		pos[0]+range_, pos[2]+range_, ids)
+		pos[0]+range_, pos[2]+range_, ids[:])
 
 	for i := 0; i < nids; i++ {
 		ag := agents[ids[i]]

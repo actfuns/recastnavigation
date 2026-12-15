@@ -1,6 +1,7 @@
 package detour_crowd
 
 import (
+	"math/rand"
 	"testing"
 
 	"github.com/actfuns/recastnavigation/detour"
@@ -542,4 +543,223 @@ func BenchmarkCrowdRequestAndPath(b *testing.B) {
 		}
 		c.RemoveAgent(idx)
 	}
+}
+
+func TestCrowdGetAgentIndex(t *testing.T) {
+	navQuery := createTestNavMeshQuery(t)
+	c := NewCrowd()
+	if !c.Init(8, 0.6, navQuery) {
+		t.Fatal("Crowd.Init failed")
+	}
+	filter := detour.NewQueryFilter()
+	filter.IncludeFlags = 0xffff
+	c.SetFilter(0, filter)
+	params := &CrowdAgentParams{
+		Radius:              0.5,
+		Height:              2.0,
+		MaxAcceleration:     8.0,
+		MaxSpeed:            3.5,
+		CollisionQueryRange: 6,
+		QueryFilterType:     0,
+	}
+
+	var slots []int
+	for i := 0; i < 6; i++ {
+		idx := c.AddAgent([3]float32{float32(1 + i), 0, 1}, params)
+		if idx < 0 {
+			t.Fatalf("AddAgent %d failed", i)
+		}
+		slots = append(slots, idx)
+	}
+
+	for _, idx := range slots {
+		if got := c.getAgentIndex(&c.agents[idx]); got != idx {
+			t.Fatalf("getAgentIndex(&agents[%d]) = %d", idx, got)
+		}
+		if got := c.getAgentIndex(c.GetAgent(idx)); got != idx {
+			t.Fatalf("getAgentIndex(GetAgent(%d)) = %d", idx, got)
+		}
+	}
+	if got := c.getAgentIndex(nil); got != -1 {
+		t.Fatalf("getAgentIndex(nil) = %d, want -1", got)
+	}
+
+	removed := slots[2]
+	c.RemoveAgent(removed)
+	reused := c.AddAgent([3]float32{1, 0, 1}, params)
+	if reused != removed {
+		t.Fatalf("reused slot = %d, want %d", reused, removed)
+	}
+	if got := c.getAgentIndex(&c.agents[reused]); got != reused {
+		t.Fatalf("getAgentIndex after reuse = %d, want %d", got, reused)
+	}
+}
+
+func TestStressCrowdVariants(t *testing.T) {
+	cases := []struct {
+		name      string
+		maxAgents int
+		nAgents   int
+		radius    float32
+		flags     uint8
+		avoidType uint8
+		seed      int64
+	}{
+		{"single", 1, 1, 0.3, CrowdOptimizeVis | CrowdOptimizeTopo | CrowdObstacleAvoidance | CrowdSeparation | CrowdAnticipateTurns, 0, 1},
+		{"small", 16, 8, 0.5, CrowdOptimizeVis | CrowdOptimizeTopo | CrowdObstacleAvoidance | CrowdSeparation | CrowdAnticipateTurns, 1, 2},
+		{"medium", 48, 24, 0.6, CrowdOptimizeVis | CrowdObstacleAvoidance | CrowdSeparation, 2, 3},
+		{"large", 64, 40, 0.7, CrowdOptimizeVis | CrowdOptimizeTopo | CrowdObstacleAvoidance | CrowdSeparation | CrowdAnticipateTurns, 3, 4},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			navQuery := createTestNavMeshQueryEx(t, 1, 1024)
+			crowd := NewCrowd()
+			if !crowd.Init(c.maxAgents, 0.6, navQuery) {
+				t.Fatal("Crowd.Init failed")
+			}
+			filter := detour.NewQueryFilter()
+			filter.IncludeFlags = 0xffff
+			for i := range filter.AreaCost {
+				filter.AreaCost[i] = 1.0
+			}
+			crowd.SetFilter(0, filter)
+			params := &CrowdAgentParams{
+				Radius:                c.radius,
+				Height:                2.0,
+				MaxAcceleration:       8.0,
+				MaxSpeed:              3.5,
+				CollisionQueryRange:   6,
+				PathOptimizationRange: 10,
+				SeparationWeight:      3.0,
+				UpdateFlags:           c.flags,
+				ObstacleAvoidanceType: c.avoidType,
+				QueryFilterType:       0,
+			}
+			rng := rand.New(rand.NewSource(c.seed))
+			added := 0
+			for i := 0; i < c.nAgents; i++ {
+				pos := [3]float32{float32(0.5 + rng.Float64()*8), 0, float32(0.5 + rng.Float64()*8)}
+				ref, nearest, err := navQuery.FindNearestPoly(pos, [3]float32{2, 4, 2}, filter)
+				if err != nil || ref == 0 {
+					continue
+				}
+				idx := crowd.AddAgent(nearest, params)
+				if idx < 0 {
+					continue
+				}
+				added++
+				targetPos := [3]float32{float32(0.5 + rng.Float64()*8), 0, float32(0.5 + rng.Float64()*8)}
+				targetRef, targetNearest, err := navQuery.FindNearestPoly(targetPos, [3]float32{2, 4, 2}, filter)
+				if err == nil && targetRef != 0 {
+					crowd.RequestMoveTarget(idx, targetRef, targetNearest)
+				}
+				if idx := crowd.AddAgent(nearest, params); idx >= 0 {
+					crowd.RemoveAgent(idx)
+				}
+			}
+			if added != c.nAgents {
+				t.Fatalf("added %d agents, want %d", added, c.nAgents)
+			}
+			const dt = float32(1.0 / 60.0)
+			for frame := 0; frame < 25; frame++ {
+				crowd.Update(dt, nil)
+			}
+			active := crowd.GetActiveAgents()
+			for _, ag := range active {
+				if !finiteCrowdVec(ag.npos) || !finiteCrowdVec(ag.vel) {
+					t.Fatalf("agent has non-finite state: pos=%v vel=%v", ag.npos, ag.vel)
+				}
+				idx := crowd.getAgentIndex(ag)
+				if idx < 0 || &crowd.agents[idx] != ag {
+					t.Fatalf("getAgentIndex invariant failed: idx=%d", idx)
+				}
+			}
+			for i := 0; i < c.maxAgents; i += 5 {
+				if crowd.agents[i].active {
+					crowd.RemoveAgent(i)
+					newIdx := crowd.AddAgent([3]float32{1, 0, 1}, params)
+					if newIdx >= 0 && crowd.getAgentIndex(&crowd.agents[newIdx]) != newIdx {
+						t.Fatalf("reused agent index mismatch: %d", newIdx)
+					}
+				}
+			}
+			for frame := 0; frame < 10; frame++ {
+				crowd.Update(dt, nil)
+			}
+			if len(crowd.GetActiveAgents()) > c.maxAgents {
+				t.Fatalf("active agents exceed capacity")
+			}
+		})
+	}
+}
+
+func BenchmarkCrowdUpdateScale(b *testing.B) {
+	for _, n := range []int{4, 16, 32, 64} {
+		b.Run("agents_"+itoa(n), func(b *testing.B) {
+			navQuery := createTestNavMeshQuery(b)
+			crowd := NewCrowd()
+			if !crowd.Init(128, 0.6, navQuery) {
+				b.Fatal("Crowd.Init failed")
+			}
+			filter := detour.NewQueryFilter()
+			filter.IncludeFlags = 0xffff
+			for i := range filter.AreaCost {
+				filter.AreaCost[i] = 1.0
+			}
+			crowd.SetFilter(0, filter)
+			params := &CrowdAgentParams{
+				Radius:                0.5,
+				Height:                2.0,
+				MaxAcceleration:       8.0,
+				MaxSpeed:              3.5,
+				CollisionQueryRange:   6,
+				PathOptimizationRange: 10,
+				SeparationWeight:      3.0,
+				UpdateFlags:           CrowdOptimizeVis | CrowdOptimizeTopo | CrowdObstacleAvoidance | CrowdSeparation,
+				ObstacleAvoidanceType: 0,
+				QueryFilterType:       0,
+			}
+			for i := 0; i < n; i++ {
+				gx := float32(1 + (i*3)%9)
+				gz := float32(1 + (i*5)%9)
+				ref, nearest, err := navQuery.FindNearestPoly([3]float32{gx, 0, gz}, [3]float32{2, 4, 2}, filter)
+				if err != nil || ref == 0 {
+					continue
+				}
+				idx := crowd.AddAgent(nearest, params)
+				if idx < 0 {
+					continue
+				}
+				tx := float32(9 - (i*3)%8)
+				tz := float32(9 - (i*5)%8)
+				tref, tnearest, err := navQuery.FindNearestPoly([3]float32{tx, 0, tz}, [3]float32{2, 4, 2}, filter)
+				if err == nil && tref != 0 {
+					crowd.RequestMoveTarget(idx, tref, tnearest)
+				}
+			}
+			const dt = float32(1.0 / 60.0)
+			for i := 0; i < 5; i++ {
+				crowd.Update(dt, nil)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				crowd.Update(dt, nil)
+			}
+		})
+	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
 }

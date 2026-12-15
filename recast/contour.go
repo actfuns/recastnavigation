@@ -186,10 +186,8 @@ func distToTriMesh(p [3]float32, verts []float32, tris []int, ntris int) float32
 
 func distToPoly(nvert int, verts []float32, p [3]float32) float32 {
 	dmin := float32(math.MaxFloat32)
-	var i, j int
 	c := false
-	for i, j = 0, nvert-1; i < nvert; j = i {
-		i++
+	for i, j := 0, nvert-1; i < nvert; j, i = i, i+1 {
 		vi := Vcopy(verts[i*3:])
 		vj := Vcopy(verts[j*3:])
 		if (vi[2] > p[2]) != (vj[2] > p[2]) &&
@@ -402,7 +400,11 @@ func delaunayHull(npts int, pts []float32, nhull int, hull []int, tris *[]int, e
 	nfaces := 0
 	nedges := 0
 	maxEdges := npts * 10
-	*edges = make([]int, maxEdges*4)
+	if cap(*edges) < maxEdges*4 {
+		*edges = make([]int, maxEdges*4)
+	} else {
+		*edges = (*edges)[:maxEdges*4]
+	}
 
 	for i, j := 0, nhull-1; i < nhull; j = i {
 		i++
@@ -420,7 +422,11 @@ func delaunayHull(npts int, pts []float32, nhull int, hull []int, tris *[]int, e
 		currentEdge++
 	}
 
-	*tris = make([]int, nfaces*4)
+	if cap(*tris) < nfaces*4 {
+		*tris = make([]int, nfaces*4)
+	} else {
+		*tris = (*tris)[:nfaces*4]
+	}
 	for i := 0; i < nfaces*4; i++ {
 		(*tris)[i] = -1
 	}
@@ -752,8 +758,8 @@ func distancePtSegInt(x, z, px, pz, qx, qz int) float32 {
 	return dx*dx + dz*dz
 }
 
-func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags int) []int {
-	simplified := make([]int, 0, 64)
+func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags int, simplified []int) []int {
+	simplified = simplified[:0]
 	hasConnections := false
 	for i := 0; i < len(points); i += 4 {
 		if (points[i+3] & contourRegMask) != 0 {
@@ -844,8 +850,14 @@ func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags 
 		}
 
 		if maxi != -1 && maxd > (maxError*maxError) {
-			newVert := []int{points[maxi*4+0], points[maxi*4+1], points[maxi*4+2], maxi}
-			simplified = append(simplified[:(i+1)*4], append(newVert, simplified[(i+1)*4:]...)...)
+			insert := (i + 1) * 4
+			n := len(simplified)
+			simplified = append(simplified, 0, 0, 0, 0)
+			copy(simplified[insert+4:n+4], simplified[insert:n])
+			simplified[insert+0] = points[maxi*4+0]
+			simplified[insert+1] = points[maxi*4+1]
+			simplified[insert+2] = points[maxi*4+2]
+			simplified[insert+3] = maxi
 		} else {
 			i++
 		}
@@ -895,8 +907,14 @@ func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags 
 			}
 
 			if maxi != -1 {
-				newVert := []int{points[maxi*4+0], points[maxi*4+1], points[maxi*4+2], maxi}
-				simplified = append(simplified[:(i+1)*4], append(newVert, simplified[(i+1)*4:]...)...)
+				insert := (i + 1) * 4
+				n := len(simplified)
+				simplified = append(simplified, 0, 0, 0, 0)
+				copy(simplified[insert+4:n+4], simplified[insert:n])
+				simplified[insert+0] = points[maxi*4+0]
+				simplified[insert+1] = points[maxi*4+1]
+				simplified[insert+2] = points[maxi*4+2]
+				simplified[insert+3] = maxi
 			} else {
 				i++
 			}
@@ -1203,7 +1221,7 @@ func BuildContours(ctx context.Context, chf *CompactHeightfield, maxError float3
 				StopTimer(ctx, TimerBuildContoursTrace)
 
 				StartTimer(ctx, TimerBuildContoursSimplify)
-				simplified = simplifyContour(verts, maxError, maxEdgeLen, buildFlags)
+				simplified = simplifyContour(verts, maxError, maxEdgeLen, buildFlags, simplified)
 				simplified = removeDegenerateSegments(simplified)
 				StopTimer(ctx, TimerBuildContoursSimplify)
 

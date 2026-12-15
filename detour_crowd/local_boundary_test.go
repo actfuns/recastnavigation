@@ -372,3 +372,23 @@ func TestLocalBoundaryIsValid(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkLocalBoundaryUpdate(b *testing.B) {
+	navQuery := createTestNavMeshQuery(b)
+	filter := detour.NewQueryFilter()
+	filter.IncludeFlags = 0xffff
+	for i := range filter.AreaCost {
+		filter.AreaCost[i] = 1.0
+	}
+	pos := [3]float32{5, 0, 5}
+	ref, nearest, err := navQuery.FindNearestPoly(pos, [3]float32{2, 4, 2}, filter)
+	if err != nil || ref == 0 {
+		b.Fatal("FindNearestPoly failed")
+	}
+	boundary := NewLocalBoundary()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		boundary.Update(ref, nearest, 6, navQuery, filter)
+	}
+}

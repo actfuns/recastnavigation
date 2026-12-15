@@ -323,7 +323,7 @@ func floodRegion(x, y, i int, level, r uint16, chf *CompactHeightfield, srcReg, 
 	return count > 0
 }
 
-func expandRegions(maxIter int, level uint16, chf *CompactHeightfield, srcReg, srcDist []uint16, stack *[]LevelStackEntry, fillStack bool) {
+func expandRegions(maxIter int, level uint16, chf *CompactHeightfield, srcReg, srcDist []uint16, stack *[]LevelStackEntry, fillStack bool, dirtyEntries *[]DirtyEntry) {
 	w := chf.Width
 	h := chf.Height
 
@@ -351,11 +351,11 @@ func expandRegions(maxIter int, level uint16, chf *CompactHeightfield, srcReg, s
 		}
 	}
 
-	dirtyEntries := make([]DirtyEntry, 0)
+	dirty := (*dirtyEntries)[:0]
 	iter := 0
 	for len(*stack) > 0 {
 		failed := 0
-		dirtyEntries = dirtyEntries[:0]
+		dirty = dirty[:0]
 
 		for j := 0; j < len(*stack); j++ {
 			x := (*stack)[j].x
@@ -389,17 +389,17 @@ func expandRegions(maxIter int, level uint16, chf *CompactHeightfield, srcReg, s
 			}
 			if r != 0 {
 				(*stack)[j].index = -1 // mark as used
-				dirtyEntries = append(dirtyEntries, DirtyEntry{i, r, d2})
+				dirty = append(dirty, DirtyEntry{i, r, d2})
 			} else {
 				failed++
 			}
 		}
 
 		// Copy entries that differ between src and dst to keep them in sync.
-		for i := 0; i < len(dirtyEntries); i++ {
-			idx := dirtyEntries[i].index
-			srcReg[idx] = dirtyEntries[i].region
-			srcDist[idx] = dirtyEntries[i].distance2
+		for i := 0; i < len(dirty); i++ {
+			idx := dirty[i].index
+			srcReg[idx] = dirty[i].region
+			srcDist[idx] = dirty[i].distance2
 		}
 
 		if failed == len(*stack) {
@@ -413,6 +413,7 @@ func expandRegions(maxIter int, level uint16, chf *CompactHeightfield, srcReg, s
 			}
 		}
 	}
+	*dirtyEntries = dirty
 }
 
 func sortCellsByLevel(startLevel uint16, chf *CompactHeightfield, srcReg []uint16, nbStacks int, stacks [][]LevelStackEntry, loglevelsPerStack uint16) {
@@ -1309,12 +1310,17 @@ func BuildRegions(ctx context.Context, chf *CompactHeightfield, borderSize, minR
 
 	const logNbStacks = 3
 	const nbStacks = 1 << logNbStacks
+	initCap := 256
+	if chf.SpanCount < initCap {
+		initCap = chf.SpanCount
+	}
 	lvlStacks := make([][]LevelStackEntry, nbStacks)
 	for i := 0; i < nbStacks; i++ {
-		lvlStacks[i] = make([]LevelStackEntry, 0, 256)
+		lvlStacks[i] = make([]LevelStackEntry, 0, initCap)
 	}
 
-	stack := make([]LevelStackEntry, 0, 256)
+	stack := make([]LevelStackEntry, 0, initCap)
+	var dirtyEntries []DirtyEntry
 
 	if borderSize > 0 {
 		bw := borderSize
@@ -1354,7 +1360,7 @@ func BuildRegions(ctx context.Context, chf *CompactHeightfield, borderSize, minR
 		}
 
 		// Expand current regions until no empty connected cells found.
-		expandRegions(8, level, chf, srcReg, srcDist, &lvlStacks[sId], false)
+		expandRegions(8, level, chf, srcReg, srcDist, &lvlStacks[sId], false, &dirtyEntries)
 
 		// Mark new regions with IDs.
 		for j := 0; j < len(lvlStacks[sId]); j++ {
@@ -1374,7 +1380,7 @@ func BuildRegions(ctx context.Context, chf *CompactHeightfield, borderSize, minR
 	}
 
 	// Expand current regions until no empty connected cells found.
-	expandRegions(8*8, 0, chf, srcReg, srcDist, &stack, true)
+	expandRegions(8*8, 0, chf, srcReg, srcDist, &stack, true, &dirtyEntries)
 
 	// Merge regions and filter out small regions.
 	overlaps := make([]int, 0)

@@ -3,6 +3,7 @@ package detour_tile_cache
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"testing"
 
 	"github.com/actfuns/recastnavigation/detour"
@@ -1875,4 +1876,307 @@ func BenchmarkTileCacheUpdate(b *testing.B) {
 			}
 		}
 	})
+}
+
+func makeTileCacheLayerOfSize(size int) (*TileCacheLayerHeader, []uint8, []uint8, []uint8) {
+	cs := float32(0.3)
+	header := &TileCacheLayerHeader{
+		Magic: TileCacheMagic, Version: TileCacheVersion,
+		Tx: 0, Ty: 0, Tlayer: 0,
+		Bmin:  [3]float32{0, 0, 0},
+		Bmax:  [3]float32{float32(size) * cs, 4, float32(size) * cs},
+		Width: uint8(size), Height: uint8(size),
+		Minx: 0, Maxx: uint8(size - 1),
+		Miny: 0, Maxy: uint8(size - 1),
+	}
+	n := size * size
+	heights := make([]uint8, n)
+	areas := make([]uint8, n)
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			idx := y*size + x
+			heights[idx] = 10
+			if x >= 1 && x <= size-2 && y >= 1 && y <= size-2 {
+				areas[idx] = TileCacheWalkableArea
+			} else {
+				areas[idx] = TileCacheNullArea
+			}
+		}
+	}
+	cons := computeCons(size, size, heights, areas, 5)
+	return header, heights, areas, cons
+}
+
+func setupTileCacheBench(b testing.TB, header *TileCacheLayerHeader, heights, areas, cons []uint8) (*TileCache, *detour.NavMesh, *detour.NavMeshQuery) {
+	b.Helper()
+	comp := &testCompressor{}
+	alloc := &testAlloc{}
+	tc := NewTileCache()
+	params := defaultParams()
+	params.Width = int32(header.Width)
+	params.Height = int32(header.Height)
+	params.MaxSimplificationError = 1.3
+	if err := tc.Init(params, alloc, comp, &testMeshProcess{}); err != nil {
+		b.Fatalf("TileCache.Init: %v", err)
+	}
+	data, dataSize, err := BuildTileCacheLayer(comp, header, heights, areas, cons)
+	if err != nil {
+		b.Fatalf("BuildTileCacheLayer: %v", err)
+	}
+	if _, err := tc.AddTile(data, dataSize, 0); err != nil {
+		b.Fatalf("AddTile: %v", err)
+	}
+	m := &detour.NavMesh{}
+	if err := m.Init(&detour.NavMeshParams{
+		Orig:       header.Bmin,
+		TileWidth:  header.Bmax[0] - header.Bmin[0],
+		TileHeight: header.Bmax[2] - header.Bmin[2],
+		MaxTiles:   1,
+		MaxPolys:   4096,
+	}); err != nil {
+		b.Fatalf("NavMesh.Init: %v", err)
+	}
+	tileRef := tc.GetTileRef(&tc.tiles[0])
+	if err := tc.BuildNavMeshTile(tileRef, m); err != nil {
+		b.Fatalf("BuildNavMeshTile: %v", err)
+	}
+	q := detour.NewNavMeshQuery()
+	if err := q.Init(m, 65535); err != nil {
+		b.Fatalf("query.Init: %v", err)
+	}
+	return tc, m, q
+}
+
+func drainTileCacheUpdates(t *testing.T, tc *TileCache, nav *detour.NavMesh) {
+	t.Helper()
+	for i := 0; i < 64; i++ {
+		done, err := tc.Update(1.0, nav)
+		if err != nil {
+			t.Fatalf("TileCache.Update: %v", err)
+		}
+		if done {
+			return
+		}
+	}
+	t.Fatal("TileCache.Update did not complete")
+}
+
+func snapshotNavTile(m *detour.NavMesh) (verts []float32, polys []detour.Poly) {
+	for i := range m.Tiles {
+		tile := &m.Tiles[i]
+		if tile.Header != nil {
+			verts = append([]float32(nil), tile.Verts...)
+			polys = append([]detour.Poly(nil), tile.Polys...)
+			return
+		}
+	}
+	return nil, nil
+}
+
+func TestStressTileCacheObstacles(t *testing.T) {
+	for _, size := range []int{12, 20} {
+		t.Run("size_"+itoaTileCache(size), func(t *testing.T) {
+			header, heights, areas, cons := makeTileCacheLayerOfSize(size)
+			tc, m, q := setupTileCacheBench(t, header, heights, areas, cons)
+			origVerts, origPolys := snapshotNavTile(m)
+			if len(origPolys) == 0 {
+				t.Fatal("initial navmesh empty")
+			}
+			filter := makeFilter()
+			he := [3]float32{0.5, 2, 0.5}
+			extent := header.Bmax[0]
+			rng := rand.New(rand.NewSource(int64(size * 31)))
+			for iter := 0; iter < 10; iter++ {
+				cx := float32(0.25+rng.Float64()*0.5) * extent
+				cz := float32(0.25+rng.Float64()*0.5) * extent
+				var obRef ObstacleRef
+				var err error
+				switch iter % 3 {
+				case 0:
+					obRef, err = tc.AddObstacle([3]float32{cx, 0, cz}, float32(0.08+rng.Float64()*0.12)*extent, 2.0)
+				case 1:
+					rad := float32(0.08+rng.Float64()*0.1) * extent
+					obRef, err = tc.AddBoxObstacle([3]float32{cx - rad, 0, cz - rad}, [3]float32{cx + rad, 2, cz + rad})
+				case 2:
+					rad := float32(0.08+rng.Float64()*0.1) * extent
+					obRef, err = tc.AddBoxObstacleRot([3]float32{cx, 0, cz},
+						[3]float32{rad, 1, rad * 0.7}, float32(rng.Float64()*math.Pi))
+				}
+				if err != nil {
+					t.Fatalf("iter %d AddObstacle: %v", iter, err)
+				}
+				drainTileCacheUpdates(t, tc, m)
+
+				p0 := [3]float32{extent * 0.3, 1, extent * 0.3}
+				p1 := [3]float32{extent * 0.8, 1, extent * 0.8}
+				r0, n0, err := q.FindNearestPoly(p0, he, filter)
+				if err != nil || r0 == 0 {
+					t.Fatalf("iter %d FindNearestPoly start: ref=%d err=%v", iter, r0, err)
+				}
+				r1, n1, err := q.FindNearestPoly(p1, he, filter)
+				if err != nil || r1 == 0 {
+					t.Fatalf("iter %d FindNearestPoly end: ref=%d err=%v", iter, r1, err)
+				}
+				path := make([]detour.PolyRef, 1024)
+				n, err := q.FindPath(r0, r1, n0, n1, filter, path)
+				if err != nil {
+					t.Fatalf("iter %d FindPath: %v", iter, err)
+				}
+				if n > 0 && path[n-1] != r1 {
+					t.Fatalf("iter %d path does not reach target", iter)
+				}
+				hit := &detour.RaycastHit{}
+				if err := q.Raycast(r0, n0, n1, filter, 0, 0, hit); err != nil {
+					t.Fatalf("iter %d Raycast: %v", iter, err)
+				}
+				refs := make([]detour.PolyRef, 1024)
+				parents := make([]detour.PolyRef, 1024)
+				costs := make([]float32, 1024)
+				if nc, err := q.FindPolysAroundCircle(r0, n0, extent*0.2, filter, refs, parents, costs, 1024); err != nil || nc <= 0 {
+					t.Fatalf("iter %d FindPolysAroundCircle: n=%d err=%v", iter, nc, err)
+				}
+				if err := tc.RemoveObstacle(obRef); err != nil {
+					t.Fatalf("iter %d RemoveObstacle: %v", iter, err)
+				}
+				drainTileCacheUpdates(t, tc, m)
+			}
+			afterVerts, afterPolys := snapshotNavTile(m)
+			if len(afterVerts) != len(origVerts) || len(afterPolys) != len(origPolys) {
+				t.Fatalf("tile topology changed after removing all obstacles: verts %d->%d polys %d->%d",
+					len(origVerts), len(afterVerts), len(origPolys), len(afterPolys))
+			}
+			for i := range origVerts {
+				if origVerts[i] != afterVerts[i] {
+					t.Fatalf("tile vert %d changed after removing all obstacles", i)
+				}
+			}
+			for i := range origPolys {
+				if origPolys[i] != afterPolys[i] {
+					t.Fatalf("tile poly %d changed after removing all obstacles", i)
+				}
+			}
+		})
+	}
+}
+
+func itoaTileCache(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
+
+func BenchmarkTileCacheUpdateSizes(b *testing.B) {
+	for _, size := range []int{12, 20, 32} {
+		b.Run("size_"+itoaTileCache(size), func(b *testing.B) {
+			header, heights, areas, cons := makeTileCacheLayerOfSize(size)
+			tc, nav, _ := setupTileCacheBench(b, header, heights, areas, cons)
+			extent := header.Bmax[0]
+			obPos := [3]float32{extent * 0.4, 0, extent * 0.4}
+			rad := extent * 0.12
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ref, err := tc.AddObstacle(obPos, rad, 3.0)
+				if err != nil {
+					b.Fatalf("AddObstacle: %v", err)
+				}
+				for {
+					done, err := tc.Update(1.0, nav)
+					if err != nil {
+						b.Fatalf("Update: %v", err)
+					}
+					if done {
+						break
+					}
+				}
+				if err := tc.RemoveObstacle(ref); err != nil {
+					b.Fatalf("RemoveObstacle: %v", err)
+				}
+				for {
+					done, err := tc.Update(1.0, nav)
+					if err != nil {
+						b.Fatalf("Update: %v", err)
+					}
+					if done {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTileCacheObstacleTypes(b *testing.B) {
+	header, heights, areas, cons := makeTileCacheLayerOfSize(20)
+	for _, kind := range []string{"cylinder", "box", "oriented_box"} {
+		b.Run(kind, func(b *testing.B) {
+			tc, nav, _ := setupTileCacheBench(b, header, heights, areas, cons)
+			extent := header.Bmax[0]
+			center := [3]float32{extent * 0.5, 0, extent * 0.5}
+			rad := extent * 0.12
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var ref ObstacleRef
+				var err error
+				switch kind {
+				case "cylinder":
+					ref, err = tc.AddObstacle(center, rad, 3.0)
+				case "box":
+					ref, err = tc.AddBoxObstacle([3]float32{center[0] - rad, 0, center[2] - rad},
+						[3]float32{center[0] + rad, 2, center[2] + rad})
+				case "oriented_box":
+					ref, err = tc.AddBoxObstacleRot(center, [3]float32{rad, 1, rad * 0.6}, 0.7)
+				}
+				if err != nil {
+					b.Fatalf("Add obstacle: %v", err)
+				}
+				for {
+					done, err := tc.Update(1.0, nav)
+					if err != nil {
+						b.Fatalf("Update: %v", err)
+					}
+					if done {
+						break
+					}
+				}
+				if err := tc.RemoveObstacle(ref); err != nil {
+					b.Fatalf("RemoveObstacle: %v", err)
+				}
+				for {
+					done, err := tc.Update(1.0, nav)
+					if err != nil {
+						b.Fatalf("Update: %v", err)
+					}
+					if done {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTileCacheBuildLayer(b *testing.B) {
+	for _, size := range []int{20, 40} {
+		b.Run("size_"+itoaTileCache(size), func(b *testing.B) {
+			header, heights, areas, cons := makeTileCacheLayerOfSize(size)
+			comp := &testCompressor{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := BuildTileCacheLayer(comp, header, heights, areas, cons); err != nil {
+					b.Fatalf("BuildTileCacheLayer: %v", err)
+				}
+			}
+		})
+	}
 }

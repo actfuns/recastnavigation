@@ -3,6 +3,7 @@ package recast
 import (
 	"context"
 	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -989,4 +990,154 @@ func TestRasterizeTriangles(t *testing.T) {
 			t.Errorf("span[1+2*width].Next = %v, want nil", span.Next)
 		}
 	})
+}
+
+func TestDividePolyStackBuffer(t *testing.T) {
+	in := []float32{
+		0, 0, 0,
+		2, 0, 0,
+		2, 0, 2,
+		0, 0, 2,
+	}
+	out1 := make([]float32, 12*3)
+	out2 := make([]float32, 12*3)
+	nv1, nv2 := dividePoly(in, 4, out1, out2, 1, AxisX)
+	if nv1 != 4 || nv2 != 4 {
+		t.Fatalf("dividePoly counts = (%d, %d), want (4, 4)", nv1, nv2)
+	}
+	for i := 0; i < nv1; i++ {
+		if out1[i*3] < -1e-6 || out1[i*3] > 1+1e-6 {
+			t.Fatalf("out1 vert %d x = %v, want [0,1]", i, out1[i*3])
+		}
+	}
+	for i := 0; i < nv2; i++ {
+		if out2[i*3] < 1-1e-6 || out2[i*3] > 2+1e-6 {
+			t.Fatalf("out2 vert %d x = %v, want [1,2]", i, out2[i*3])
+		}
+	}
+}
+
+func TestBuildPolyDetailReusesBuffers(t *testing.T) {
+	ctx := context.Background()
+	chf := &CompactHeightfield{Cs: 1, Ch: 1}
+	hp := &HeightPatch{data: make([]uint16, 100), width: 10, height: 10}
+	in := []float32{
+		0, 0, 0,
+		4, 0, 0,
+		4, 0, 4,
+		0, 0, 4,
+	}
+	verts := make([]float32, 256*3)
+	var tris, edges, samples []int
+	var nverts int
+	buildPolyDetail(ctx, in, 4, 1, 0.5, 1, chf, hp, verts, &nverts, &tris, &edges, &samples)
+	if len(tris) == 0 || len(samples) == 0 {
+		t.Fatalf("first buildPolyDetail: tris=%d samples=%d", len(tris), len(samples))
+	}
+	baseTris := append([]int(nil), tris...)
+	baseEdges := append([]int(nil), edges...)
+	baseSamples := append([]int(nil), samples...)
+	baseVerts := append([]float32(nil), verts[:nverts*3]...)
+
+	tris = tris[:cap(tris)]
+	for i := range tris {
+		tris[i] = 999
+	}
+	edges = edges[:cap(edges)]
+	for i := range edges {
+		edges[i] = 999
+	}
+	samples = samples[:cap(samples)]
+	for i := range samples {
+		samples[i] = 999
+	}
+	verts = make([]float32, 256*3)
+	var nverts2 int
+	buildPolyDetail(ctx, in, 4, 1, 0.5, 1, chf, hp, verts, &nverts2, &tris, &edges, &samples)
+	if nverts2 != nverts {
+		t.Fatalf("nverts = %d, want %d", nverts2, nverts)
+	}
+	if len(tris) != len(baseTris) {
+		t.Fatalf("tris len = %d, want %d", len(tris), len(baseTris))
+	}
+	for i := range tris {
+		if tris[i] != baseTris[i] {
+			t.Fatalf("tris[%d] = %d, want %d", i, tris[i], baseTris[i])
+		}
+	}
+	if len(edges) != len(baseEdges) {
+		t.Fatalf("edges len = %d, want %d", len(edges), len(baseEdges))
+	}
+	for i := range edges {
+		if edges[i] != baseEdges[i] {
+			t.Fatalf("edges[%d] = %d, want %d", i, edges[i], baseEdges[i])
+		}
+	}
+	if len(samples) != len(baseSamples) {
+		t.Fatalf("samples len = %d, want %d", len(samples), len(baseSamples))
+	}
+	for i := range samples {
+		if samples[i] != baseSamples[i] {
+			t.Fatalf("samples[%d] = %d, want %d", i, samples[i], baseSamples[i])
+		}
+	}
+	for i := range baseVerts {
+		if verts[i] != baseVerts[i] {
+			t.Fatalf("verts[%d] = %v, want %v", i, verts[i], baseVerts[i])
+		}
+	}
+}
+
+func TestStressMarkWalkableMatchesNormal(t *testing.T) {
+	rng := rand.New(rand.NewSource(1234))
+	verts := make([]float32, 300*3*3)
+	tris := make([]int, 300*3)
+	for i := 0; i < 300; i++ {
+		for j := 0; j < 3; j++ {
+			base := (i*3 + j) * 3
+			verts[base+0] = float32(rng.Float64()*4 - 2)
+			verts[base+1] = float32(rng.Float64()*4 - 2)
+			verts[base+2] = float32(rng.Float64()*4 - 2)
+			tris[i*3+j] = i*3 + j
+		}
+	}
+	ctx := context.Background()
+	for _, angle := range []float32{0, 15, 30, 45, 60, 75, 89} {
+		thr := float32(math.Cos(float64(angle / 180.0 * Pi)))
+		for mode := 0; mode < 2; mode++ {
+			areaID := make([]uint8, 300)
+			if mode == 0 {
+				MarkWalkableTriangles(ctx, angle, verts, 900, tris, 300, areaID)
+			} else {
+				for i := range areaID {
+					areaID[i] = 1
+				}
+				ClearUnwalkableTriangles(ctx, angle, verts, 900, tris, 300, areaID)
+			}
+			for i := 0; i < 300; i++ {
+				tri := tris[i*3 : i*3+3]
+				v0 := Vcopy(verts[tri[0]*3:])
+				v1 := Vcopy(verts[tri[1]*3:])
+				v2 := Vcopy(verts[tri[2]*3:])
+				ny := CalcTriNormal(v0, v1, v2)[1]
+				if mode == 0 {
+					want := uint8(NullArea)
+					if ny > thr {
+						want = WalkableArea
+					}
+					if areaID[i] != want {
+						t.Fatalf("Mark angle=%v tri=%d got=%d want=%d ny=%v thr=%v", angle, i, areaID[i], want, ny, thr)
+					}
+				} else {
+					want := uint8(1)
+					if ny <= thr {
+						want = NullArea
+					}
+					if areaID[i] != want {
+						t.Fatalf("Clear angle=%v tri=%d got=%d want=%d ny=%v thr=%v", angle, i, areaID[i], want, ny, thr)
+					}
+				}
+			}
+		}
+	}
 }

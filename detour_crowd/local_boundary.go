@@ -95,11 +95,11 @@ func (b *LocalBoundary) Update(ref PolyRef, pos [3]float32, collisionQueryRange 
 
 	// Secondly, store all polygon edges.
 	b.nsegs = 0
-	maxSegsPerPoly := recastVerstsPerPolygon * 3
-	segs := make([]NeighbourSeg, maxSegsPerPoly)
+	const maxSegsPerPoly = recastVerstsPerPolygon * 3
+	var segs [maxSegsPerPoly]NeighbourSeg
 
 	for j := 0; j < b.npolys; j++ {
-		nsegs, _ := navquery.GetPolyWallSegments(b.polys[j], filter, segs, maxSegsPerPoly)
+		nsegs, _ := navquery.GetPolyWallSegments(b.polys[j], filter, segs[:], maxSegsPerPoly)
 		for k := 0; k < nsegs; k++ {
 			sArr := segs[k].Seg
 			// Skip too distant segments.

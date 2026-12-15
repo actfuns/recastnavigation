@@ -197,6 +197,10 @@ func buildTestNavmeshBytes(t testing.TB) []byte {
 		offset++
 		buf[offset] = dm.TriCount
 		offset++
+		buf[offset] = 0
+		offset++
+		buf[offset] = 0
+		offset++
 	}
 	for offset < hdrSize+vertsSize+polysSize+linksSize+dmSize {
 		buf[offset] = 0
@@ -378,7 +382,7 @@ func buildGridNavmeshBytes(t testing.TB, rows, cols int, cellSize float32) []byt
 		Layer:           0,
 		PolyCount:       int32(nPolys),
 		VertCount:       int32(nVerts),
-		MaxLinkCount:    int32(nPolys * 2),
+		MaxLinkCount:    int32(nPolys * 4),
 		DetailMeshCount: int32(nPolys),
 		DetailVertCount: 0,
 		DetailTriCount:  int32(nPolys),
@@ -505,6 +509,10 @@ func buildGridNavmeshBytes(t testing.TB, rows, cols int, cellSize float32) []byt
 		buf[offset] = dm.VertCount
 		offset++
 		buf[offset] = dm.TriCount
+		offset++
+		buf[offset] = 0
+		offset++
+		buf[offset] = 0
 		offset++
 	}
 	for offset < hdrSize+vertsSize+polysSize+linksSize+dmSize {
@@ -1852,4 +1860,77 @@ func TestFindPathExactResult(t *testing.T) {
 		t.Errorf("path[%d] = %d, expected endRef %d", lastIdx, path[lastIdx], endRef)
 	}
 	t.Logf("path refs: %v (count=%d)", path[:pathCount], pathCount)
+}
+
+func TestPolyIndexInTileAndDetailQueries(t *testing.T) {
+	m := buildTestGridNavmesh(t, 5, 5, 10)
+	tile := &m.Tiles[0]
+	if tile.Header == nil {
+		t.Fatal("tile not initialized")
+	}
+
+	for i := range tile.Polys {
+		if got := polyIndexInTile(tile, &tile.Polys[i]); got != uint32(i) {
+			t.Fatalf("polyIndexInTile(poly %d) = %d", i, got)
+		}
+	}
+	if got := polyIndexInTile(tile, nil); got != 0 {
+		t.Fatalf("polyIndexInTile(nil) = %d, want 0", got)
+	}
+	if got := polyIndexInTile(nil, &tile.Polys[0]); got != 0 {
+		t.Fatalf("polyIndexInTile(nil tile) = %d, want 0", got)
+	}
+
+	q := createTestQuery(t, m)
+	base := m.GetPolyRefBase(tile)
+	for i := range tile.Polys {
+		poly := &tile.Polys[i]
+		nv := int(poly.VertCount)
+		var cx, cz float32
+		for j := 0; j < nv; j++ {
+			vi := int(poly.Verts[j]) * 3
+			cx += tile.Verts[vi]
+			cz += tile.Verts[vi+2]
+		}
+		cx /= float32(nv)
+		cz /= float32(nv)
+
+		pos := [3]float32{cx, 0, cz}
+		h, ok := m.getPolyHeight(tile, poly, pos)
+		if !ok || math.Abs(float64(h)) > 1e-4 {
+			t.Fatalf("getPolyHeight(poly %d) = (%v, %v), want (0, true)", i, h, ok)
+		}
+
+		ref := base | PolyRef(i)
+		closest, overPoly, err := q.ClosestPointOnPoly(ref, [3]float32{cx, 5, cz})
+		if err != nil || !overPoly {
+			t.Fatalf("ClosestPointOnPoly(poly %d) = (over=%v, err=%v), want over=true", i, overPoly, err)
+		}
+		if math.Abs(float64(closest[0]-cx)) > 1e-4 || math.Abs(float64(closest[2]-cz)) > 1e-4 ||
+			math.Abs(float64(closest[1])) > 1e-4 {
+			t.Fatalf("ClosestPointOnPoly(poly %d) = %v, want (%v, 0, %v)", i, closest, cx, cz)
+		}
+	}
+}
+
+func TestGridNavmeshLinkCompleteness(t *testing.T) {
+	const rows, cols = 5, 5
+	m := buildTestGridNavmesh(t, rows, cols, 10)
+	tile := &m.Tiles[0]
+	total := 0
+	for i := 0; i < int(tile.Header.PolyCount); i++ {
+		p := &tile.Polys[i]
+		n := 0
+		for l := p.FirstLink; l != NullLink; l = tile.Links[l].Next {
+			n++
+			total++
+		}
+		if n == 0 {
+			t.Fatalf("poly %d has no links", i)
+		}
+	}
+	want := 2 * (rows*cols + rows*(cols-1) + (rows-1)*cols)
+	if total != want {
+		t.Fatalf("total links = %d, want %d", total, want)
+	}
 }

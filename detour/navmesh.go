@@ -487,14 +487,29 @@ func (m *NavMesh) baseOffMeshLinks(tile *MeshTile) {
 	}
 }
 
-func closestPointOnDetailEdges(tile *MeshTile, poly *Poly, pos [3]float32, closest *[3]float32, onlyBoundary bool) {
-	ip := uint32(0)
-	for i := range tile.Polys {
-		if &tile.Polys[i] == poly {
-			ip = uint32(i)
-			break
-		}
+func polyIndexInTile(tile *MeshTile, poly *Poly) uint32 {
+	if tile == nil || poly == nil || len(tile.Polys) == 0 {
+		return 0
 	}
+	base := uintptr(unsafe.Pointer(&tile.Polys[0]))
+	addr := uintptr(unsafe.Pointer(poly))
+	if addr < base {
+		return 0
+	}
+	size := unsafe.Sizeof(Poly{})
+	offset := addr - base
+	if offset%size != 0 {
+		return 0
+	}
+	idx := uint32(offset / size)
+	if int(idx) >= len(tile.Polys) || &tile.Polys[idx] != poly {
+		return 0
+	}
+	return idx
+}
+
+func closestPointOnDetailEdges(tile *MeshTile, poly *Poly, pos [3]float32, closest *[3]float32, onlyBoundary bool) {
+	ip := polyIndexInTile(tile, poly)
 	pd := &tile.DetailMeshes[ip]
 
 	dmin := float32(math.MaxFloat32)
@@ -546,13 +561,7 @@ func (m *NavMesh) getPolyHeight(tile *MeshTile, poly *Poly, pos [3]float32) (flo
 		return 0, false
 	}
 
-	ip := uint32(0)
-	for i := range tile.Polys {
-		if &tile.Polys[i] == poly {
-			ip = uint32(i)
-			break
-		}
-	}
+	ip := polyIndexInTile(tile, poly)
 	pd := &tile.DetailMeshes[ip]
 
 	var verts [VertsPerPolygon * 3]float32

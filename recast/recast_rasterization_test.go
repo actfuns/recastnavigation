@@ -2,6 +2,7 @@ package recast
 
 import (
 	"context"
+	"math/rand"
 	"testing"
 )
 
@@ -908,4 +909,72 @@ func TestRasterizeTriangle(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStressRasterizeOverloadsConsistency(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	const nTris = 40
+	verts := make([]float32, nTris*3*3)
+	trisInt := make([]int, nTris*3)
+	trisUShort := make([]uint16, nTris*3)
+	areas := make([]uint8, nTris)
+	for i := 0; i < nTris; i++ {
+		for j := 0; j < 3; j++ {
+			base := (i*3 + j) * 3
+			verts[base+0] = float32(rng.Float64() * 8)
+			verts[base+1] = float32(rng.Float64() * 2)
+			verts[base+2] = float32(rng.Float64() * 8)
+			trisInt[i*3+j] = i*3 + j
+			trisUShort[i*3+j] = uint16(i*3 + j)
+		}
+		areas[i] = uint8(1 + i%4)
+	}
+	ctx := context.Background()
+	bmin, bmax := CalcBounds(verts, nTris*3)
+	for _, cs := range []float32{0.5, 1.0} {
+		ch := float32(0.25)
+		w, h := CalcGridSize(bmin, bmax, cs)
+		mk := func() *Heightfield { return CreateHeightfield(ctx, w, h, bmin, bmax, cs, ch) }
+		hfIndexed := mk()
+		hfUShort := mk()
+		hfSeq := mk()
+		hfSingle := mk()
+		if err := RasterizeTriangles(ctx, verts, nTris*3, trisInt, areas, nTris, hfIndexed, 1); err != nil {
+			t.Fatalf("RasterizeTriangles: %v", err)
+		}
+		if err := RasterizeTrianglesUShort(ctx, verts, nTris*3, trisUShort, areas, nTris, hfUShort, 1); err != nil {
+			t.Fatalf("RasterizeTrianglesUShort: %v", err)
+		}
+		if err := RasterizeTrianglesVerts(ctx, verts, areas, nTris, hfSeq, 1); err != nil {
+			t.Fatalf("RasterizeTrianglesVerts: %v", err)
+		}
+		for i := 0; i < nTris; i++ {
+			tri := trisInt[i*3 : i*3+3]
+			v0 := Vcopy(verts[tri[0]*3:])
+			v1 := Vcopy(verts[tri[1]*3:])
+			v2 := Vcopy(verts[tri[2]*3:])
+			if err := RasterizeTriangle(ctx, v0, v1, v2, areas[i], hfSingle, 1); err != nil {
+				t.Fatalf("RasterizeTriangle: %v", err)
+			}
+		}
+		compare := func(name string, a, b *Heightfield) {
+			t.Helper()
+			for col := 0; col < a.Width*a.Height; col++ {
+				sa, sb := a.Spans[col], b.Spans[col]
+				for sa != nil && sb != nil {
+					if sa.Smin != sb.Smin || sa.Smax != sb.Smax || sa.Area != sb.Area {
+						t.Fatalf("cs=%v %s col=%d span mismatch: (%d,%d,%d) vs (%d,%d,%d)",
+							cs, name, col, sa.Smin, sa.Smax, sa.Area, sb.Smin, sb.Smax, sb.Area)
+					}
+					sa, sb = sa.Next, sb.Next
+				}
+				if sa != nil || sb != nil {
+					t.Fatalf("cs=%v %s col=%d span chain length mismatch", cs, name, col)
+				}
+			}
+		}
+		compare("ushort", hfIndexed, hfUShort)
+		compare("seq", hfIndexed, hfSeq)
+		compare("single", hfIndexed, hfSingle)
+	}
 }

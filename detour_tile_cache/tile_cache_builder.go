@@ -183,7 +183,8 @@ func BuildTileCacheRegions(alloc TileCacheAlloc, layer *TileCacheLayer, walkable
 	}
 
 	nsweeps := w
-	sweeps := make([]dtLayerSweepSpan, nsweeps)
+	var sweepsArr [256]dtLayerSweepSpan
+	sweeps := sweepsArr[:nsweeps]
 
 	var regId uint8 = 0
 
@@ -267,7 +268,8 @@ func BuildTileCacheRegions(alloc TileCacheAlloc, layer *TileCacheLayer, walkable
 
 	// Allocate and init layer regions.
 	nregs := int(regId)
-	regs := make([]dtLayerMonotoneRegion, nregs)
+	var regsArr [256]dtLayerMonotoneRegion
+	regs := regsArr[:nregs]
 	for i := 0; i < nregs; i++ {
 		regs[i].regId = 0xff
 	}
@@ -1732,14 +1734,14 @@ func getPolyMergeValue(pa, pb []uint16, verts []uint16) (int, int, int) {
 }
 
 func mergePolys(pa, pb []uint16, ea, eb int) {
-	tmp := make([]uint16, maxVertsPerPoly*2)
+	var tmp [maxVertsPerPoly * 2]uint16
+	for i := range tmp {
+		tmp[i] = TileCacheNullIdx
+	}
 
 	na := countPolyVerts(pa)
 	nb := countPolyVerts(pb)
 
-	for i := range tmp {
-		tmp[i] = TileCacheNullIdx
-	}
 	n := 0
 	for i := 0; i < na-1; i++ {
 		tmp[n] = pa[(ea+1+i)%na]

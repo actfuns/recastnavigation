@@ -6,6 +6,16 @@ import (
 	"math"
 )
 
+func fillUint16(data []uint16, val uint16) {
+	if len(data) == 0 {
+		return
+	}
+	data[0] = val
+	for n := 1; n < len(data); n *= 2 {
+		copy(data[n:], data[:n])
+	}
+}
+
 func getHeightDataSeeds(ctx context.Context, chf *CompactHeightfield, poly []uint16, npoly int, verts []uint16, bs int, hp *HeightPatch, queue *[]int) {
 	offset := [18]int{
 		0, 0, -1, -1, 0, -1, 1, -1, 1, 0, 1, 1, 0, 1, -1, 1, -1, 0,
@@ -57,9 +67,7 @@ func getHeightDataSeeds(ctx context.Context, chf *CompactHeightfield, poly []uin
 
 	dirs := [4]int{0, 1, 2, 3}
 
-	for i := 0; i < hp.width*hp.height; i++ {
-		hp.data[i] = 0
-	}
+	fillUint16(hp.data[:hp.width*hp.height], 0)
 
 	cx := -1
 	cy := -1
@@ -129,9 +137,7 @@ func getHeightDataSeeds(ctx context.Context, chf *CompactHeightfield, poly []uin
 	*queue = (*queue)[:0]
 	*queue = append(*queue, cx+bs, cy+bs, ci)
 
-	for i := 0; i < hp.width*hp.height; i++ {
-		hp.data[i] = 0xffff
-	}
+	fillUint16(hp.data[:hp.width*hp.height], 0xffff)
 	cs := chf.Spans[ci]
 	hp.data[cx-hp.xmin+(cy-hp.ymin)*hp.width] = cs.Y
 }
@@ -143,9 +149,7 @@ func push3(queue *[]int, v1, v2, v3 int) {
 func getHeightData(ctx context.Context, chf *CompactHeightfield, poly []uint16, npoly int, verts []uint16, bs int, hp *HeightPatch, queue *[]int, region uint16) {
 	*queue = (*queue)[:0]
 
-	for i := 0; i < hp.width*hp.height; i++ {
-		hp.data[i] = 0xffff
-	}
+	fillUint16(hp.data[:hp.width*hp.height], 0xffff)
 
 	empty := true
 
@@ -242,8 +246,8 @@ func buildPolyDetail(ctx context.Context, in []float32, nin int,
 	const maxVerts = 127
 	const maxTris = 255
 	const maxVertsPerEdge = 32
-	edge := make([]float32, (maxVertsPerEdge+1)*3)
-	hull := make([]int, maxVerts)
+	var edge [(maxVertsPerEdge + 1) * 3]float32
+	var hull [maxVerts]int
 	nhull := 0
 
 	nverts := nin
@@ -254,8 +258,8 @@ func buildPolyDetail(ctx context.Context, in []float32, nin int,
 		verts[i*3+2] = in[i*3+2]
 	}
 
-	tris := make([]int, 0, 512)
-	edges := make([]int, 0, 64)
+	tris := (*trisOut)[:0]
+	edges := (*edgesOut)[:0]
 
 	cs := chf.Cs
 	ics := 1.0 / cs
@@ -302,7 +306,7 @@ func buildPolyDetail(ctx context.Context, in []float32, nin int,
 				pos[1] = float32(getHeight(pos[0], pos[1], pos[2], cs, ics, chf.Ch, heightSearchRadius, hp)) * chf.Ch
 			}
 
-			idx := make([]int, maxVertsPerEdge)
+			var idx [maxVertsPerEdge]int
 			idx[0] = 0
 			idx[1] = nn
 			nidx := 2
@@ -361,7 +365,7 @@ func buildPolyDetail(ctx context.Context, in []float32, nin int,
 		*nvertsOut = nverts
 		*trisOut = tris
 		*edgesOut = edges
-		*samplesOut = nil
+		*samplesOut = (*samplesOut)[:0]
 		return
 	}
 
@@ -372,7 +376,7 @@ func buildPolyDetail(ctx context.Context, in []float32, nin int,
 		*nvertsOut = nverts
 		*trisOut = tris
 		*edgesOut = edges
-		*samplesOut = nil
+		*samplesOut = (*samplesOut)[:0]
 		return
 	}
 
@@ -389,7 +393,7 @@ func buildPolyDetail(ctx context.Context, in []float32, nin int,
 		z0 := int(math.Floor(float64(bmin[2] / sampleDist)))
 		z1 := int(math.Ceil(float64(bmax[2] / sampleDist)))
 
-		samples := make([]int, 0, 512)
+		samples := (*samplesOut)[:0]
 		for z := z0; z < z1; z++ {
 			for x := x0; x < x1; x++ {
 				pt := [3]float32{
@@ -541,12 +545,15 @@ func BuildPolyMeshDetail(ctx context.Context, mesh *PolyMesh, chf *CompactHeight
 		height: maxhh,
 	}
 
+	vcap := nPolyVerts + nPolyVerts/2
+	tcap := vcap * 2
+
 	dmesh.Nmeshes = mesh.Npolys
 	dmesh.Meshes = make([]uint32, dmesh.Nmeshes*4)
 	dmesh.Nverts = 0
 	dmesh.Ntris = 0
-	dmesh.Verts = make([]float32, 0)
-	dmesh.Tris = make([]uint8, 0)
+	dmesh.Verts = make([]float32, 0, vcap*3)
+	dmesh.Tris = make([]uint8, 0, tcap*4)
 
 	for i := 0; i < mesh.Npolys; i++ {
 		p := mesh.Polys[i*nvp*2:]
